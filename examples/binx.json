@@ -1,0 +1,6 @@
+{
+  "name": "x509_examples",
+  "dependencies": {
+    "x509": ".."
+  }
+}

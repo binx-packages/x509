@@ -1,0 +1,623 @@
+/*
+  malformed_test.bx: attacks. Certificates, requests, keys and signatures
+  cut short, damaged, written another way than DER allows, or altered.
+*/
+
+import crypto
+import fs
+import x509
+
+private fn b(list: List[Int]) -> Bytes {
+  Bytes.from_list(list) ?? "".to_bytes()
+}
+
+private fn none_at_all() -> Bytes {
+  "".to_bytes()
+}
+
+private fn seq(parts: List[Bytes]) -> Bytes {
+  var all = none_at_all()
+  for p in parts {
+    all = all + p
+  }
+  x509.write_der(0x30, all)
+}
+
+private fn zeros(n: Int) -> Bytes {
+  var out: List[Int] = []
+  for _ in 0..n {
+    out.push(0)
+  }
+  b(out)
+}
+
+private fn sample(name: String) -> x509.Certificate! {
+  x509.parse_pem(fs.read("testdata/openssl/{name}.pem")?)
+}
+
+private fn raws(content: Bytes) -> List[Bytes]! {
+  var out: List[Bytes] = []
+  for d in x509.der_items(content) {
+    out.push(d.raw)
+  }
+  out
+}
+
+// The message `parse` refuses with, or "read".
+private fn parsed(data: Bytes) -> String {
+  match x509.parse(data) {
+    ok(_) -> "read"
+    err(e) -> e.message
+  }
+}
+
+private fn refused(message: String, wanted: String) {
+  assert(message.starts_with("x509: ") and message.contains(wanted), "{message}, not {wanted}")
+}
+
+// A server's certificate with item `at` of its content replaced (0 the
+// version, 1 the serial number, 2 the algorithm, 3 the issuer, 4 the dates,
+// 5 the subject, 6 the key, 7 the extensions).
+private fn with_item(at: Int, value: Bytes) -> Bytes! {
+  let outer = raws(x509.der(sample("server_p256")?.der)?.content)
+  var items = raws(x509.der(outer[0])?.content)
+  items[at] = value
+  seq([seq(items), outer[1], outer[2]])
+}
+
+private fn with_extension(oid: String, value: Bytes) -> Bytes! {
+  let e = seq([x509.write_oid(oid)?, x509.write_der(0x04, value)])
+  with_item(7, x509.write_der(0xA3, seq([e])))
+}
+
+// ================================================================ DER
+
+fn test_der_has_one_form() {
+  let cases = {
+    "": "ends inside",
+    "30": "ends inside",
+    "1f": "ends inside",
+    "1f81": "inside a tag",
+    "1f8101": "inside a length",
+    "1f800101": "shortest form",
+    "1f1e00": "shortest form",
+    "1fffffffffff7f00": "shortest form",
+    "3080": "indefinite",
+    "30800000": "indefinite",
+    "3081": "larger than",
+    "30820001": "shortest form",
+    "3085010000000000": "larger than",
+    "30847fffffff": "longer than the data",
+    "3084ffffffff": "longer than the data",
+    "3003020101ff": "1 more bytes",
+    "300402010": "longer"
+  }
+  for hex in cases.keys() {
+    let data = unhex(hex)
+    let message = match x509.der(data) {
+      ok(_) -> "read"
+      err(e) -> e.message
+    }
+    refused(message, cases[hex] ?? "")
+  }
+
+  // A length of 127 or less in the long form, and one with a zero before.
+  for head in [[4, 0x81, 127], [4, 0x82, 0, 127], [4, 0x82, 0, 200], [4, 0x83, 0, 1, 0]] {
+    let message = match x509.der(b(head) + zeros(256)) {
+      ok(_) -> "read"
+      err(e) -> e.message
+    }
+    refused(message, "shortest form")
+  }
+  match x509.der_at(b([5, 0]), -1) {
+    ok(_) -> assert(false, "read")
+    err(e) -> refused(e.message, "ends inside")
+  }
+}
+
+private fn unhex(text: String) -> Bytes {
+  let digits = "0123456789abcdef"
+  var out: List[Int] = []
+  for i in 0..text.len() / 2 {
+    out.push((digits.find(text.slice(2 * i, 2 * i + 1)) ?? 0) * 16 + (digits.find(text.slice(2 * i + 1, 2 * i + 2)) ?? 0))
+  }
+  b(out)
+}
+
+fn test_der_reads_what_it_writes() -> ! {
+  for n in [0, 1, 127, 128, 255, 256, 65535, 65536, 16777216] {
+    let d = x509.der(x509.write_der(0x04, zeros(n)))
+    assert_eq(d.content.len(), n)
+  }
+  assert_eq(x509.der(b([0x1F, 0x81, 0x01, 0]))?.number, 129)
+
+  for oid in ["0.0", "1.39", "2.5.4.3", "2.999", "1.2.840.113549.1.1.11", "2.281474976710655"] {
+    let back = x509.der_oid(x509.der(x509.write_oid(oid)?)?) catch e {
+      e.message
+    }
+    assert_eq(back, oid)
+  }
+  for oid in ["", "1", "3.1", "1.40", "1.-1", "1.02", "a.b", "1.2.99999999999999999999"] {
+    match x509.write_oid(oid) {
+      ok(_) -> assert(false, "{oid} was written")
+      err(e) -> refused(e.message, "isn't an object identifier")
+    }
+  }
+}
+
+fn test_integers_and_identifiers() -> ! {
+  let integers = {
+    "0200": "isn't an integer",
+    "0101ff": "isn't an integer",
+    "02020001": "shortest form",
+    "0202ff80": "shortest form",
+    "0201ff": "negative",
+    "02050100000000": "too large"
+  }
+  for hex in integers.keys() {
+    let message = match x509.der_small_int(x509.der(unhex(hex))?, "a number") {
+      ok(_) -> "read"
+      err(e) -> e.message
+    }
+    refused(message, integers[hex] ?? "")
+  }
+  assert_eq(x509.der_small_int(x509.der(unhex("0a0102"))?, "a number")?, 2)
+
+  // Empty, cut short, a leading 0x80, too large, not an identifier.
+  for hex in ["0600", "060181", "0603800103", "06032a8001", "060a2affffffffffffffff7f", "040103"] {
+    match x509.der_oid(x509.der(unhex(hex))?) {
+      ok(text) -> assert(false, "{hex} was read as {text}")
+      err(e) -> refused(e.message, "object identifier")
+    }
+  }
+}
+
+// ================================================================ certificates
+
+fn test_every_cut_is_refused() -> ! {
+  for kind in ["rsa", "p256", "ed25519"] {
+    let der = sample("server_{kind}")?.der
+    for n in 0..der.len() {
+      assert(parsed(der.slice(0, n)) != "read", "{n} bytes were enough")
+    }
+    refused(parsed(der + b([0])), "more bytes")
+  }
+}
+
+// Any one bit changed: either it's no longer a certificate, or its
+// signature no longer holds.
+fn test_every_changed_byte_is_noticed() -> ! {
+  let ca = sample("ca_p256")
+  let der = sample("server_p256")?.der
+  let check = x509.Check(roots: [ca], usage: "any", at: ca.not_before + 86400)
+  var damaged = 0
+  for i in 0..der.len() {
+    for bit in [1, 0x20, 0x80] {
+      let changed = der.slice(0, i) + b([der.byte(i) ^ bit]) + der.slice(i + 1, der.len())
+      let c = x509.parse(changed) catch e {
+        assert_eq(e.fields["reason"] ?? "none", "malformed")
+        damaged += 1
+        continue
+      }
+      match x509.verify(c, check) {
+        ok(_) -> assert(false, "byte {i} changed and still accepted")
+        err(_) -> damaged += 1
+      }
+    }
+  }
+  assert_eq(damaged, 3 * der.len())
+}
+
+fn test_malformed_certificates() -> ! {
+  let good = sample("server_p256")
+  let outer = raws(x509.der(good.der)?.content)
+  let items = raws(x509.der(outer[0])?.content)
+  assert_eq(parsed(with_item(0, items[0])?), "read")
+
+  refused(parsed(zeros(1048577)), "larger than")
+  refused(parsed(seq([outer[0], outer[1]])), "isn't its content")
+  refused(parsed(x509.write_der(0x31, outer[0])), "expected type")
+  refused(parsed(seq([seq([items[0], items[1]]), outer[1], outer[2]])), "incomplete")
+
+  // Versions: 1 is never written, 4 doesn't exist.
+  refused(parsed(with_item(0, x509.write_der(0xA0, b([2, 1, 0])))?), "version 1")
+  refused(parsed(with_item(0, x509.write_der(0xA0, b([2, 1, 3])))?), "version 4")
+  refused(parsed(with_item(0, x509.write_der(0xA0, b([2, 1, 1])))?), "unexpected data")
+
+  // Serial numbers.
+  refused(parsed(with_item(1, b([2, 1, 0]))?), "zero")
+  refused(parsed(with_item(1, b([2, 1, 0x80]))?), "negative")
+  refused(parsed(with_item(1, b([2, 2, 0, 1]))?), "shortest form")
+  refused(parsed(with_item(1, x509.write_der(2, b([1]) + zeros(21)))?), "longer than 20")
+
+  // The algorithm inside and outside must be the same one.
+  let ed = seq([x509.write_oid("1.3.101.112")?])
+  refused(parsed(with_item(2, ed)?), "differ")
+  refused(parsed(seq([outer[0], ed, outer[2]])), "differ")
+  refused(parsed(seq([outer[0], outer[1], b([3, 2, 1, 0])])), "whole number of bytes")
+  refused(parsed(seq([outer[0], outer[1], b([3, 1, 8])])), "isn't a bit string")
+  refused(parsed(seq([outer[0], outer[1], b([3, 2, 1, 1])])), "past its end")
+
+  refused(parsed(with_item(3, seq([]))?), "no issuer")
+  refused(parsed(with_item(4, seq([]))?), "a start and an end")
+}
+
+fn test_malformed_dates() -> ! {
+  let good = x509.write_der(0x17, "250101000000Z".to_bytes())
+  let cases = {
+    "2501010000Z": "isn't YYMMDD",
+    "250101000000+0100": "isn't YYMMDD",
+    "2501010000000": "isn't YYMMDD",
+    "25010100000 Z": "isn't YYMMDD",
+    "251301000000Z": "doesn't exist",
+    "250001000000Z": "doesn't exist",
+    "250229000000Z": "doesn't exist",
+    "250100000000Z": "doesn't exist",
+    "250101240000Z": "doesn't exist",
+    "250101006000Z": "doesn't exist",
+    "250101000060Z": "doesn't exist",
+    "20250101000000.5Z": "isn't YYMMDD"
+  }
+  for text in cases.keys() {
+    refused(parsed(with_item(4, seq([good, x509.write_der(0x17, text.to_bytes())]))?), cases[text] ?? "")
+    refused(parsed(with_item(4, seq([x509.write_der(0x18, text.to_bytes()), good]))?), "time")
+  }
+  let old = x509.parse(with_item(4, seq([x509.write_der(0x17, "500101000000Z".to_bytes()), x509.write_der(0x18, "00010101000000Z".to_bytes())]))?)
+  assert_eq(x509.time_text(old.not_before), "1950-01-01 00:00:00 UTC")
+  assert_eq(x509.time_text(old.not_after), "0001-01-01 00:00:00 UTC")
+}
+
+fn test_names_of_every_text_type() -> ! {
+  let cn = x509.write_oid("2.5.4.3")
+  let texts = {
+    "0c03c3a961": "éa",
+    "1302206f": " o",
+    "1a02206f": " o",
+    "1402e961": "éa",
+    "1e0400e90061": "éa",
+    "1e0420ac0061": "€a",
+    "1c040001f341": "🍁",
+    "0c01ff": "-",
+    "1301e9": "-",
+    "1e0100": "-",
+    "1e02d800": "-",
+    "1c0400110000": "-",
+    "030100": "#030100"
+  }
+  for hex in texts.keys() {
+    let name = seq([x509.write_der(0x31, seq([cn, unhex(hex)]))])
+    let wanted = texts[hex] ?? ""
+    match x509.parse(with_item(5, name)?) {
+      ok(c) -> assert_eq("{hex} {c.subject.common_name()}", "{hex} {wanted}")
+      err(e) -> {
+        assert_eq(wanted, "-")
+        refused(e.message, "text that isn't valid")
+      }
+    }
+  }
+
+  refused(parsed(with_item(5, seq([x509.write_der(0x31, none_at_all())]))?), "empty part")
+  refused(parsed(with_item(5, seq([x509.write_der(0x31, seq([cn]))]))?), "isn't a type and a value")
+  assert_eq(sample("ca_rsa")?.subject.get("L"), "")
+}
+
+fn test_malformed_extensions() -> ! {
+  let dns = x509.write_der(0x82, "shop.example".to_bytes())
+  let san = "2.5.29.17"
+  refused(parsed(with_item(7, x509.write_der(0xA3, seq([])))?), "empty list of extensions")
+  refused(parsed(with_item(7, x509.write_der(0xA3, seq([seq([x509.write_oid(san)?])])))?), "isn't an identifier and its bytes")
+  refused(parsed(with_item(7, x509.write_der(0xA3, seq([seq([x509.write_oid(san)?, b([1, 1, 7]), b([4, 0])])])))?), "isn't a boolean")
+
+  // Twice the same extension: which one counts?
+  let one = seq([x509.write_oid(san)?, x509.write_der(4, seq([dns]))])
+  refused(parsed(with_item(7, x509.write_der(0xA3, seq([one, one])))?), "twice")
+
+  // Unique identifiers may come before, in order.
+  assert_eq(parsed(with_item(7, b([0x81, 2, 0, 1, 0x82, 2, 0, 1]))?), "read")
+  refused(parsed(with_item(7, b([0x82, 2, 0, 1, 0x81, 2, 0, 1]))?), "unexpected data")
+
+  let cases = {
+    // Basic constraints, key usage, extended key usage.
+    "2.5.29.19 30090101ff020101020101": "more than a flag and a length",
+    "2.5.29.19 30060101ff0201ff": "negative",
+    "2.5.29.19 3003010101": "isn't a boolean",
+    "2.5.29.15 03020700": "allows nothing",
+    "2.5.29.15 030101": "isn't a bit string",
+    "2.5.29.37 3000": "allows nothing",
+
+    // Alternative names: none, a host with a zero byte or a space, an email
+    // address without its host, addresses of 3 bytes, unknown kinds.
+    "2.5.29.17 3000": "empty list of alternative names",
+    "2.5.29.17 3006820461002e62": "isn't a host name",
+    "2.5.29.17 30058203612062": "isn't a host name",
+    "2.5.29.17 30028200": "isn't a host name",
+    "2.5.29.17 300381016a": "isn't an email address",
+    "2.5.29.17 30058103e94061": "isn't an email address",
+    "2.5.29.17 30028600": "a URI is empty",
+    "2.5.29.17 3003860180": "a URI is empty",
+    "2.5.29.17 30058703010203": "4 or 16 bytes",
+    "2.5.29.17 30028900": "unknown kind",
+    "2.5.29.17 30020500": "unknown kind",
+    "2.5.29.17 30020500ff": "more bytes",
+
+    // Key identifiers, policies, authority information.
+    "2.5.29.14 0201ff": "isn't bytes",
+    "2.5.29.32 30023000": "empty policy",
+    "1.3.6.1.5.5.7.1.1 300430020500": "isn't a kind and a place",
+
+    // Name constraints: none, unknown, both in the wrong order, empty, a
+    // minimum distance, masks with holes or of another size.
+    "2.5.29.30 3000": "empty name constraints",
+    "2.5.29.30 3002a200": "something else than names",
+    "2.5.29.30 300ea1053003820161a0053003820161": "something else than names",
+    "2.5.29.30 3002a000": "empty list of name constraints",
+    "2.5.29.30 300aa0083006820161800101": "isn't one name",
+    "2.5.29.30 300ea00c300a87080a000000ff00ff00": "so is its mask",
+    "2.5.29.30 300ca00a300887060a00000000ff": "so is its mask",
+    "2.5.29.30 300da00b300987070a000000ff0000": "so is its mask"
+  }
+  for line in cases.keys() {
+    let p = line.split(" ")
+    refused(parsed(with_extension(p[0], unhex(p[1]))?), cases[line] ?? "")
+  }
+
+  // Revocation lists named in the ways this package doesn't read.
+  let c = x509.parse(with_extension("2.5.29.31", unhex("300c30028100" + "3006a004a1023000"))?)
+  assert_eq(c.crl_urls.len(), 0)
+}
+
+// ================================================================ public keys
+
+fn test_malformed_keys() -> ! {
+  let rsa = seq([x509.write_oid("1.2.840.113549.1.1.1")?, b([5, 0])])
+  let ed = seq([x509.write_oid("1.3.101.112")?])
+  let ec = seq([x509.write_oid("1.2.840.10045.2.1")?, x509.write_oid("1.2.840.10045.3.1.7")?])
+  let modulus = x509.write_der(2, b([0, 0x81]) + zeros(254) + b([1]))
+  let three = b([2, 1, 3])
+
+  assert_eq(x509.public_key(key_of(rsa, seq([modulus, three])))?.text(), "RSA 2048")
+  let cases = [
+    seq([rsa]),
+    key_of(seq([x509.write_oid("1.2.840.113549.1.1.1")?, b([2, 1, 1])]), seq([modulus, three])),
+    key_of(rsa, seq([modulus])),
+    key_of(rsa, seq([x509.write_der(2, b([0x81]) + zeros(254) + b([1])), three])),
+    key_of(rsa, seq([x509.write_der(2, b([0, 0x81]) + zeros(255)), three])),
+    key_of(rsa, seq([modulus, b([2, 1, 1])])),
+    key_of(rsa, seq([modulus, b([2, 1, 4])])),
+    key_of(rsa, seq([modulus, b([2, 1, 0x83])])),
+    key_of(rsa, seq([modulus, x509.write_der(2, b([1]) + zeros(4) + b([1]))])),
+    key_of(rsa, seq([modulus, three]) + b([0])),
+    key_of(ed, zeros(31)),
+    key_of(seq([x509.write_oid("1.3.101.112")?, b([5, 0])]), b([1]) + zeros(31)),
+    key_of(ed, zeros(32)),
+    key_of(ed, unhex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")),
+    key_of(ed, unhex("0100000000000000000000000000000000000000000000000000000000000080")),
+    key_of(ec, b([4]) + zeros(64)),
+    key_of(ec, b([4]) + zeros(63)),
+    key_of(ec, b([0])),
+    x509.write_der(0x31, none_at_all())
+  ]
+  for i in 0..cases.len() {
+    match x509.public_key(cases[i]) {
+      ok(_) -> assert(false, "case {i} was read")
+      err(e) -> refused(e.message, "")
+    }
+  }
+}
+
+private fn key_of(algorithm: Bytes, key: Bytes) -> Bytes {
+  seq([algorithm, x509.write_der(3, b([0]) + key)])
+}
+
+fn test_malformed_private_keys() -> ! {
+  let key = x509.generate_p256()
+  let other = x509.generate_p256()
+  let items = raws(x509.der(key.der)?.content)
+  let one = b([2, 1, 1])
+  let zero = b([2, 1, 0])
+  let ec = items[1]
+  let ed = seq([x509.write_oid("1.3.101.112")?])
+  let number = x509.write_der(4, crypto.sha256("Laval".to_bytes()))
+  let point = x509.write_der(0xA1, x509.write_der(3, b([0]) + other.public_key()?.key))
+  let rsa = x509.private_key_pem(fs.read("testdata/openssl/rsa.pem")?)
+
+  let cases = {
+    "isn't PKCS#8": seq([zero, ec]),
+    "isn't PKCS#8 ": seq([b([2, 1, 2]), ec, b([4, 0])]),
+    "is malformed": seq([zero, ec, x509.write_der(4, seq([zero, number]))]),
+    "isn't 32 bytes": seq([zero, ec, x509.write_der(4, seq([one, b([4, 1, 1])]))]),
+    "isn't its own": seq([zero, ec, x509.write_der(4, seq([one, number, point]))]),
+    "Ed25519 private key isn't 32 bytes": seq([zero, ed, b([4, 2, 4, 0])])
+  }
+  for wanted in cases.keys() {
+    match x509.private_key(cases[wanted] ?? zero) {
+      ok(_) -> assert(false, "{wanted}: read")
+      err(e) -> refused(e.message, wanted.trim())
+    }
+  }
+
+  // An RSA key whose private exponent was damaged signs nothing usable.
+  let d = rsa.der
+  let at = d.len() / 2
+  for place in [40, 330, at] {
+    let changed = d.slice(0, place) + b([d.byte(place) ^ 4]) + d.slice(place + 1, d.len())
+    match x509.private_key(changed) {
+      ok(k) -> assert(k.public_key()?.verify("a".to_bytes(), k.sign("a".to_bytes())?), "a key that doesn't work")
+      err(_) -> {}
+    }
+  }
+
+  match x509.check_pair(key, other.public_key()?) {
+    ok -> assert(false, "another key's public part")
+    err(e) -> refused(e.message, "don't match")
+  }
+
+  let texts = {
+    "": "no private key",
+    "-----BEGIN EC PRIVATE KEY-----\nMAA=\n-----END EC PRIVATE KEY-----": "malformed",
+    "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----": "isn't base64",
+    "-----BEGIN PRIVATE KEY-----\nMAA=\n": "isn't closed",
+    "-----BEGIN PRIVATE KEY-----\nMAA=\n-----END CERTIFICATE-----": "isn't closed"
+  }
+  for text in texts.keys() {
+    match x509.private_key_pem(text) {
+      ok(_) -> assert(false, "read")
+      err(e) -> refused(e.message, texts[text] ?? "")
+    }
+  }
+  let bare = x509.write_der(4, crypto.sha256("Laval".to_bytes()))
+  match x509.private_key_pem(x509.pem("EC PRIVATE KEY", seq([one, bare]))) {
+    ok(_) -> assert(false, "read")
+    err(e) -> refused(e.message, "doesn't say its curve")
+  }
+}
+
+fn test_texts_without_what_was_asked() {
+  let key = x509.pem("SOMETHING", b([5, 0]))
+  match x509.parse_pem(key) {
+    ok(_) -> assert(false, "read")
+    err(e) -> refused(e.message, "no certificate")
+  }
+  match x509.public_key_pem(key) {
+    ok(_) -> assert(false, "read")
+    err(e) -> refused(e.message, "no public key")
+  }
+  match x509.parse_request_pem(key) {
+    ok(_) -> assert(false, "read")
+    err(e) -> refused(e.message, "no certificate request")
+  }
+}
+
+// ================================================================ signatures
+
+fn test_signatures_can_not_be_changed() -> ! {
+  let text = "Montreal".to_bytes()
+  for name in ["rsa", "p256", "ed25519"] {
+    let key = x509.private_key_pem(fs.read("testdata/openssl/{name}.pem")?)
+    let public = key.public_key()
+    let s = key.sign(text)
+    assert(public.verify(text, s), "good")
+    for i in 0..s.len() {
+      let changed = s.slice(0, i) + b([s.byte(i) ^ 1]) + s.slice(i + 1, s.len())
+      assert(not public.verify(text, changed), "{name}: byte {i} changed")
+    }
+    assert(not public.verify(text, s + b([0])), "{name}: a byte more")
+    assert(not public.verify(text, s.slice(0, s.len() - 1)), "{name}: a byte less")
+    assert(not public.verify(text, none_at_all()), "{name}: nothing")
+  }
+
+  match x509.ecdsa_der(zeros(63)) {
+    ok(_) -> assert(false, "written")
+    err(e) -> refused(e.message, "64 bytes")
+  }
+}
+
+// Ed25519: S + L is another signature of the same text, if S isn't checked.
+fn test_ed25519_second_form_is_refused() -> ! {
+  let key = x509.generate_ed25519()
+  let text = "Montreal".to_bytes()
+  let s = key.sign(text)
+  let order = unhex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+  var out: List[Int] = []
+  var carry = 0
+  for i in 0..32 {
+    let sum = s.byte(32 + i) + order.byte(i) + carry
+    out.push(sum & 255)
+    carry = sum >> 8
+  }
+  assert(not key.public_key()?.verify(text, s.slice(0, 32) + b(out)), "S + L")
+}
+
+// The algorithm named in a certificate must be its authority's kind of key.
+fn test_wrong_algorithms() -> ! {
+  let ca = sample("ca_p256")
+  let outer = raws(x509.der(sample("server_p256")?.der)?.content)
+  let items = raws(x509.der(outer[0])?.content)
+  for oid in ["1.2.840.113549.1.1.11", "1.3.101.112", "1.2.840.113549.1.1.5", "1.2.840.113549.1.1.4", "1.2.840.10045.4.3.3", "1.2.3.4"] {
+    let algorithm = seq([x509.write_oid(oid)?])
+    var changed = items
+    changed[2] = algorithm
+    let c = x509.parse(seq([seq(changed), algorithm, outer[2]]))
+    var reason = "accepted"
+    c.check_signed_by(ca) catch e {
+      reason = e.fields["reason"] ?? ""
+    }
+    assert(reason == "algorithm" or reason == "signature", "{oid}: {reason}")
+  }
+}
+
+// ================================================================ requests
+
+fn test_malformed_requests() -> ! {
+  let key = x509.generate_p256()
+  let r = x509.request(x509.server_template(["shop.example"], 9)?, key)
+  let outer = raws(x509.der(r.der)?.content)
+  let items = raws(x509.der(outer[0])?.content)
+  let asking = x509.write_oid("1.2.840.113549.1.9.14")
+  let twice = seq([asking, x509.write_der(0x31, none_at_all())])
+  let zero = b([2, 1, 0])
+
+  let cases = {
+    "larger than": zeros(1048577),
+    "isn't its content": seq([outer[0]]),
+    "isn't a version": seq([seq([zero]), outer[1], outer[2]]),
+    "isn't a version ": seq([seq([b([2, 1, 1]), items[1], items[2]]), outer[1], outer[2]]),
+    "unexpected data": signed([zero, items[1], items[2], b([5, 0])], key),
+    "a type and its values": signed([zero, items[1], items[2], x509.write_der(0xA0, seq([asking]))], key),
+    "extensions twice": signed([zero, items[1], items[2], x509.write_der(0xA0, twice)], key)
+  }
+  for wanted in cases.keys() {
+    match x509.parse_request(cases[wanted] ?? zero) {
+      ok(_) -> assert(false, "{wanted}: read")
+      err(e) -> refused(e.message, wanted.trim())
+    }
+  }
+
+  // Other attributes are skipped (a challenge password, say).
+  let note = x509.write_der(0xA0, seq([x509.write_oid("1.2.840.113549.1.9.7")?, x509.write_der(0x31, b([5, 0]))]))
+  assert_eq(x509.parse_request(signed([zero, items[1], items[2], note], key)?)?.extensions.len(), 0)
+}
+
+private fn signed(items: List[Bytes], key: x509.PrivateKey) -> Bytes! {
+  let content = seq(items)
+  let algorithm = seq([x509.write_oid("1.2.840.10045.4.3.2")?])
+  seq([content, algorithm, x509.write_der(3, b([0]) + key.sign(content)?)])
+}
+
+// ================================================================ random damage
+
+// Certificates damaged at random, in several places: an error or a
+// certificate, never a crash, and never one its authority signed.
+fn test_random_damage() -> ! {
+  var state = 20260
+  for kind in ["rsa", "p256"] {
+    let ca = sample("ca_{kind}")
+    let der = sample("server_{kind}")?.der
+    for _ in 0..1500 {
+      var out: List[Int] = []
+      for i in 0..der.len() {
+        out.push(der.byte(i))
+      }
+      state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+      let times = 1 + (state >> 8) % 4
+      for _ in 0..times {
+        state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+        let at = (state >> 8) % out.len()
+        state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+        out[at] = (out[at] + 1 + (state >> 8) % 255) & 255
+      }
+      let data = b(out)
+      if data == der {
+        continue
+      }
+      let c = x509.parse(data) catch _ {
+        continue
+      }
+      match x509.verify(c, x509.Check(roots: [ca], usage: "any", at: ca.not_before + 86400)) {
+        ok(_) -> assert(false, "a damaged certificate was accepted")
+        err(_) -> {}
+      }
+      assert(c.text() != "", "its text")
+    }
+  }
+}

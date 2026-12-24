@@ -1,0 +1,2892 @@
+/*
+  x509: X.509 certificates (RFC 5280): read them, check them, make them.
+
+    import x509
+
+    // Is this server's certificate good for shop.example?
+    let chain = x509.parse_bundle(fs.read("chain.pem"))
+    let roots = x509.parse_bundle(fs.read("roots.pem"))
+    x509.verify(chain[0], x509.Check(roots: roots, intermediates: chain, name: "shop.example"))
+
+    // A private authority, and a certificate for a server.
+    let ca_key = x509.generate_p256()
+    let ca = x509.self_signed(x509.ca_template("Montreal Test CA", 3650), ca_key)
+    let key = x509.generate_p256()
+    let cert = x509.issue(x509.server_template(["shop.example"], 90), key.public_key(), ca, ca_key)
+
+  Reading is strict DER: a length or a number written longer than it needs
+  to be, bytes left over, an extension twice are refused. Signatures and
+  keys are std/crypto's (mbedTLS and Monocypher): RSA with SHA-256, ECDSA
+  P-256 with SHA-256, and Ed25519. This package does no arithmetic on keys.
+
+  Contents:
+    - DER: reading
+    - DER: writing
+    - PEM
+    - names
+    - public keys and signatures
+    - certificates
+    - general names, hosts and addresses
+    - checking a chain: verify
+    - name constraints
+    - private keys
+    - making certificates
+    - signing requests
+    - small helpers
+*/
+
+import base64
+import crypto
+import time
+
+// The largest certificate, key or request read, in bytes of DER.
+let MAX_DER = 1048576
+
+// ================================================================ DER: reading
+
+/*
+  One DER value: its tag's first byte (0x30 a sequence, 0x02 an integer,
+  0xA0 the context tag [0]...), the tag's number, its content, and the
+  whole of it as it was (`raw`: what gets signed and compared).
+*/
+type Der {
+  tag: Int
+  number: Int
+  content: Bytes
+  raw: Bytes
+}
+
+private fn bad(what: String) -> ! {
+  return Invalid("x509: {what}", {"reason": "malformed"})
+}
+
+/*
+  The DER value that starts at byte `at` of `b`. Invalid when it isn't DER:
+  cut short, of indefinite length, or with a length or a tag number written
+  longer than it needs to be.
+*/
+fn der_at(b: Bytes, at: Int) -> Der! {
+  let n = b.len()
+  if at < 0 or at + 2 > n {
+    bad("the data ends inside a tag or a length")?
+  }
+  let tag = b.byte(at)
+  var number = tag & 31
+  var i = at + 1
+
+  // Tag numbers from 31 on: 7 bits a byte.
+  if number == 31 {
+    number = 0
+    var first = true
+    var more = true
+    while more {
+      if i >= n {
+        bad("the data ends inside a tag")?
+      }
+      let c = b.byte(i)
+      if first and c == 0x80 or number > 0xFFFFFF {
+        bad("a tag number isn't in its shortest form, or is too large")?
+      }
+      number = (number << 7) | (c & 127)
+      more = c >= 128
+      first = false
+      i += 1
+    }
+    if number < 31 {
+      bad("a tag number isn't in its shortest form, or is too large")?
+    }
+  }
+
+  if i >= n {
+    bad("the data ends inside a length")?
+  }
+  var size = b.byte(i)
+  i += 1
+  if size >= 128 {
+    let count = size - 128
+    if count == 0 {
+      bad("a value of indefinite length, which DER doesn't allow")?
+    }
+    if count > 4 or i + count > n {
+      bad("a length is larger than the data")?
+    }
+    size = 0
+    for k in 0..count {
+      size = (size << 8) | b.byte(i + k)
+    }
+    if size < 128 or size >> (8 * (count - 1)) == 0 {
+      bad("a length isn't in its shortest form")?
+    }
+    i += count
+  }
+  if size > n - i {
+    bad("a value is longer than the data left")?
+  }
+  Der(tag, number, b.slice(i, i + size), b.slice(at, i + size))
+}
+
+// The one DER value that is the whole of `b`.
+fn der(b: Bytes) -> Der! {
+  let d = der_at(b, 0)
+  if d.raw.len() != b.len() {
+    bad("{b.len() - d.raw.len()} more bytes after the value")?
+  }
+  d
+}
+
+// The values inside a sequence or set, one after the other.
+fn der_items(content: Bytes) -> List[Der]! {
+  var out: List[Der] = []
+  var at = 0
+  while at < content.len() {
+    let d = der_at(content, at)
+    out.push(d)
+    at += d.raw.len()
+  }
+  out
+}
+
+// The items of `d`, which must have this tag.
+private fn items_of(d: Der, tag: Int, what: String) -> List[Der]! {
+  if d.tag != tag {
+    bad("{what} isn't the expected type (tag 0x{hex2(d.tag)}, not 0x{hex2(tag)})")?
+  }
+  der_items(d.content)
+}
+
+// The bytes of an INTEGER, big-endian with a sign: refused when longer
+// than they need to be.
+private fn integer_bytes(d: Der, what: String) -> Bytes! {
+  let c = d.content
+  if d.tag != 0x02 or c.len() == 0 {
+    bad("{what} isn't an integer")?
+  }
+  if c.len() > 1 and (c.byte(0) == 0 and c.byte(1) < 128 or c.byte(0) == 255 and c.byte(1) >= 128) {
+    bad("{what} isn't in its shortest form")?
+  }
+  c
+}
+
+// A small INTEGER or ENUMERATED, from 0 to 2^31 - 1.
+fn der_small_int(d: Der, what: String) -> Int! {
+  let c = integer_bytes(Der(if d.tag == 0x0A { 0x02 } else { d.tag }, d.number, d.content, d.raw), what)
+  if c.len() > 4 or c.byte(0) >= 128 {
+    bad("{what} is negative or too large")?
+  }
+  bits_of(c)
+}
+
+private fn der_bool(d: Der, what: String) -> Bool! {
+  if d.tag != 0x01 or d.content.len() != 1 or d.content.byte(0) != 0 and d.content.byte(0) != 255 {
+    bad("{what} isn't a boolean (0 or 255)")?
+  }
+  d.content.byte(0) == 255
+}
+
+// A BIT STRING's bytes, with how many bits at the end aren't part of it.
+private fn bit_string(d: Der, what: String) -> Bytes! {
+  let c = d.content
+  if d.tag != 0x03 or c.len() == 0 or c.byte(0) > 7 or c.len() == 1 and c.byte(0) != 0 {
+    bad("{what} isn't a bit string")?
+  }
+  if c.len() > 1 and c.byte(c.len() - 1) & ((1 << c.byte(0)) - 1) != 0 {
+    bad("{what} has bits set past its end")?
+  }
+  c.slice(1, c.len())
+}
+
+// A BIT STRING of whole bytes: a key or a signature.
+private fn whole_bits(d: Der, what: String) -> Bytes! {
+  let b = bit_string(d, what)
+  if d.content.byte(0) != 0 {
+    bad("{what} isn't a whole number of bytes")?
+  }
+  b
+}
+
+// An OBJECT IDENTIFIER as text: "2.5.4.3".
+fn der_oid(d: Der) -> String! {
+  let c = d.content
+  if d.tag != 0x06 or c.len() == 0 or c.len() > 128 or c.byte(c.len() - 1) >= 128 {
+    bad("an object identifier is malformed")?
+  }
+
+  var parts: List[String] = []
+  var arc = 0
+  var start = true
+  for i in 0..c.len() {
+    let b = c.byte(i)
+    if start and b == 0x80 or arc > 0xFFFF_FFFF_FFFF {
+      bad("an object identifier is malformed")?
+    }
+    arc = (arc << 7) | (b & 127)
+    start = b < 128
+    if not start {
+      continue
+    }
+
+    if parts.len() == 0 {
+      let top = if arc < 40 { 0 } else if arc < 80 { 1 } else { 2 }
+      parts.push("{top}")
+      arc -= top * 40
+    }
+    parts.push("{arc}")
+    arc = 0
+  }
+  parts.join(".")
+}
+
+// A UTCTime or GeneralizedTime, in the only forms RFC 5280 allows
+// (YYMMDDHHMMSSZ, YYYYMMDDHHMMSSZ), as seconds since 1970.
+private fn der_time(d: Der) -> Int! {
+  let c = d.content
+  let short = d.tag == 0x17 and c.len() == 13
+  if not short and not (d.tag == 0x18 and c.len() == 15) or c.byte(c.len() - 1) != 90 {
+    bad("a time isn't YYMMDDHHMMSSZ or YYYYMMDDHHMMSSZ")?
+  }
+  for i in 0..c.len() - 1 {
+    if c.byte(i) < 48 or c.byte(i) > 57 {
+      bad("a time isn't YYMMDDHHMMSSZ or YYYYMMDDHHMMSSZ")?
+    }
+  }
+
+  var year = 0
+  var i = 2
+  if short {
+    // RFC 5280: 50 to 99 are 1950 to 1999.
+    year = two_digits(c, 0)
+    year += if year >= 50 { 1900 } else { 2000 }
+  } else {
+    year = two_digits(c, 0) * 100 + two_digits(c, 2)
+    i = 4
+  }
+  let month = two_digits(c, i)
+  let day = two_digits(c, i + 2)
+  let hour = two_digits(c, i + 4)
+  let minute = two_digits(c, i + 6)
+  let second = two_digits(c, i + 8)
+  if month < 1 or month > 12 or day < 1 or day > days_in(year, month) or hour > 23 or minute > 59 or second > 59 {
+    bad("a time that doesn't exist")?
+  }
+  time.civil_secs(year, month, day, hour, minute, second)
+}
+
+private fn two_digits(b: Bytes, at: Int) -> Int {
+  (b.byte(at) - 48) * 10 + b.byte(at + 1) - 48
+}
+
+private fn days_in(year: Int, month: Int) -> Int {
+  (time.civil_secs(year, month + 1, 1, 0, 0, 0) - time.civil_secs(year, month, 1, 0, 0, 0)) / 86400
+}
+
+// The text of any of ASN.1's string types; none for other types, or bytes
+// that aren't text of that type.
+private fn string_text(d: Der) -> String? {
+  let c = d.content
+  match d.tag {
+    0x0C -> c.to_string()
+    0x13 -> ascii_text(c)
+    0x16 -> ascii_text(c)
+    0x12 -> ascii_text(c)
+    0x1A -> ascii_text(c)
+    0x14 -> wide_text(c, 1)
+    0x1E -> wide_text(c, 2)
+    0x1C -> wide_text(c, 4)
+    _ -> none
+  }
+}
+
+private fn is_text_tag(tag: Int) -> Bool {
+  tag == 0x0C or tag == 0x12 or tag == 0x13 or tag == 0x14 or tag == 0x16 or tag == 0x1A or tag == 0x1C or tag == 0x1E
+}
+
+private fn ascii_text(b: Bytes) -> String? {
+  for i in 0..b.len() {
+    if b.byte(i) >= 128 {
+      return none
+    }
+  }
+  b.to_string()
+}
+
+// Characters of `size` bytes each (Latin-1, UTF-16 without pairs, UTF-32).
+private fn wide_text(b: Bytes, size: Int) -> String? {
+  if b.len() % size != 0 {
+    return none
+  }
+  var out: List[Int] = []
+  for i in 0..b.len() / size {
+    let c = bits_of(b.slice(i * size, i * size + size))
+    if c < 0x80 {
+      out.push(c)
+    } else if c < 0x800 {
+      out.push(0xC0 | (c >> 6))
+      out.push(0x80 | (c & 63))
+    } else if c < 0x10000 {
+      out.push(0xE0 | (c >> 12))
+      out.push(0x80 | ((c >> 6) & 63))
+      out.push(0x80 | (c & 63))
+    } else {
+      // Past U+10FFFF this isn't UTF-8, and to_string gives none.
+      out.push(0xF0 | ((c >> 18) & 15))
+      out.push(0x80 | ((c >> 12) & 63))
+      out.push(0x80 | ((c >> 6) & 63))
+      out.push(0x80 | (c & 63))
+    }
+  }
+  (Bytes.from_list(out) ?? "".to_bytes()).to_string()
+}
+
+// ================================================================ DER: writing
+
+// A DER value: the tag's byte, the length, the content.
+fn write_der(tag: Int, content: Bytes) -> Bytes {
+  let n = content.len()
+  var head = [tag]
+  if n < 128 {
+    head.push(n)
+  } else {
+    let size = if n < 0x100 { 1 } else if n < 0x10000 { 2 } else if n < 0x1000000 { 3 } else { 4 }
+    head.push(128 + size)
+    for i in 0..size {
+      head.push((n >> (8 * (size - 1 - i))) & 255)
+    }
+  }
+  byte_list(head) + content
+}
+
+private fn write_seq(parts: List[Bytes]) -> Bytes {
+  write_der(0x30, joined(parts))
+}
+
+// A positive INTEGER from its big-endian bytes.
+private fn write_integer(b: Bytes) -> Bytes {
+  var c = without_zeros(b)
+  if c.len() == 0 or c.byte(0) >= 128 {
+    c = byte_list([0]) + c
+  }
+  write_der(0x02, c)
+}
+
+private fn write_int(n: Int) -> Bytes {
+  write_integer(big_endian(n))
+}
+
+private fn write_bits(b: Bytes) -> Bytes {
+  write_der(0x03, byte_list([0]) + b)
+}
+
+private fn write_text(s: String) -> Bytes {
+  write_der(0x0C, s.to_bytes())
+}
+
+// An OBJECT IDENTIFIER from its text. Invalid when it isn't one.
+fn write_oid(text: String) -> Bytes! {
+  let parts = text.split(".")
+  var arcs: List[Int] = []
+  for p in parts {
+    let n = p.to_int() ?? -1
+    if n < 0 or n > 0xFFFF_FFFF_FFFF or "{n}" != p {
+      bad("\"{text}\" isn't an object identifier")?
+    }
+    arcs.push(n)
+  }
+  if arcs.len() < 2 or arcs[0] > 2 or arcs[0] < 2 and arcs[1] > 39 {
+    bad("\"{text}\" isn't an object identifier")?
+  }
+
+  var out: List[Int] = []
+  for i in 1..arcs.len() {
+    let n = if i == 1 { arcs[0] * 40 + arcs[1] } else { arcs[i] }
+    var shift = 49
+    while shift > 0 and n >> shift == 0 {
+      shift -= 7
+    }
+    while shift > 0 {
+      out.push(128 | ((n >> shift) & 127))
+      shift -= 7
+    }
+    out.push(n & 127)
+  }
+  write_der(0x06, byte_list(out))
+}
+
+// write_oid for the identifiers written in this file.
+private fn known_oid(text: String) -> Bytes {
+  write_oid(text) catch "".to_bytes()
+}
+
+// UTCTime up to 2049, GeneralizedTime after, as RFC 5280 asks.
+private fn write_time(secs: Int) -> Bytes {
+  let c = civil(secs)
+  let rest = "{pad2(c.month)}{pad2(c.day)}{pad2(c.hour)}{pad2(c.minute)}{pad2(c.second)}Z"
+  if c.year >= 1950 and c.year < 2050 {
+    return write_der(0x17, "{pad2(c.year % 100)}{rest}".to_bytes())
+  }
+  write_der(0x18, "{pad2(c.year / 100)}{pad2(c.year % 100)}{rest}".to_bytes())
+}
+
+// ================================================================ PEM
+
+// One block of a PEM file: "CERTIFICATE", "PRIVATE KEY"..., and its bytes.
+type Block {
+  label: String
+
+  #[Sensitive]
+  der: Bytes
+}
+
+/*
+  Every block of PEM text, in order; what's between them is skipped, as
+  RFC 7468 allows. Invalid when a block isn't closed, or holds something
+  other than base64 (an old-style encrypted key, with its headers, is).
+*/
+fn pem_blocks(text: String) -> List[Block]! {
+  var out: List[Block] = []
+  var label = ""
+  var body: List[String] = []
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if label == "" {
+      if line.starts_with("-----BEGIN ") and line.ends_with("-----") and line.len() > 16 {
+        label = line.slice(11, line.len() - 5)
+      }
+      continue
+    }
+
+    if line == "-----END {label}-----" {
+      let der = base64.decode(body.join("")) ?? "".to_bytes()
+      if der.len() == 0 {
+        bad("the PEM block \"{label}\" isn't base64")?
+      }
+      out.push(Block(label, der))
+      label = ""
+      body = []
+      continue
+    }
+    if line.contains(":") {
+      bad("the PEM block \"{label}\" has headers: encrypted keys aren't read, decrypt it first")?
+    }
+    if line.starts_with("-----") {
+      bad("the PEM block \"{label}\" isn't closed")?
+    }
+    body.push(line)
+  }
+  if label != "" {
+    bad("the PEM block \"{label}\" isn't closed")?
+  }
+  out
+}
+
+// DER as PEM text: base64 in lines of 64 between BEGIN and END.
+fn pem(label: String, der: Bytes) -> String {
+  let b = base64.encode(der)
+  var lines = ["-----BEGIN {label}-----"]
+  var at = 0
+  while at < b.len() {
+    let end = if at + 64 < b.len() { at + 64 } else { b.len() }
+    lines.push(b.slice(at, end))
+    at = end
+  }
+  lines.push("-----END {label}-----")
+  lines.push("")
+  lines.join("\n")
+}
+
+// ================================================================ names
+
+// One attribute of a name. Several can share a `set` (its position in the
+// name), though they rarely do.
+type Attribute {
+  oid: String
+  value: String
+  set: Int
+}
+
+/*
+  A certificate's subject or issuer: "CN=Montreal Test CA, O=Shop". `raw`
+  is its DER.
+*/
+type Name {
+  attributes: List[Attribute] = []
+  raw: Bytes = "".to_bytes()
+
+  // The first attribute with this short name ("CN", "O", "OU", "C", "ST",
+  // "L", "serialNumber", "emailAddress", ...) or object identifier; "" when
+  // there's none.
+  fn get(self, key: String) -> String {
+    for a in self.attributes {
+      if a.oid == key or short_name(a.oid) == key {
+        return a.value
+      }
+    }
+    ""
+  }
+
+  fn common_name(self) -> String {
+    self.get("CN")
+  }
+
+  fn is_empty(self) -> Bool {
+    self.attributes.len() == 0
+  }
+
+  // For people, in the certificate's order: "C=CA, O=Shop, CN=shop.example".
+  fn text(self) -> String {
+    var parts: List[String] = []
+    for a in self.attributes {
+      parts.push("{short_name(a.oid)}={escaped(a.value)}")
+    }
+    parts.join(", ")
+  }
+
+  // Whether two names are the same, as RFC 5280 section 7.1 compares them:
+  // whatever the string types, the case of letters and the spaces.
+  fn same(self, other: Name) -> Bool {
+    if self.raw == other.raw {
+      return true
+    }
+    self.attributes.len() == other.attributes.len() and starts_name(other, self)
+  }
+}
+
+// Whether `name` begins with every attribute of `prefix`.
+private fn starts_name(name: Name, prefix: Name) -> Bool {
+  let n = prefix.attributes.len()
+  if n > name.attributes.len() {
+    return false
+  }
+  for i in 0..n {
+    let a = name.attributes[i]
+    let b = prefix.attributes[i]
+    if a.oid != b.oid or a.set != b.set or folded(a.value) != folded(b.value) {
+      return false
+    }
+  }
+
+  // Not in the middle of a set of attributes.
+  n == 0 or n == name.attributes.len() or name.attributes[n].set != prefix.attributes[n - 1].set
+}
+
+// Lowercase ASCII, without spaces at the ends or several in a row.
+private fn folded(s: String) -> String {
+  var words: List[String] = []
+  for w in lower_ascii(s).split(" ") {
+    if w != "" {
+      words.push(w)
+    }
+  }
+  words.join(" ")
+}
+
+// A value inside `text()`: what would be read as something else is escaped.
+private fn escaped_list(names: List[String]) -> String {
+  var out: List[String] = []
+  for n in names {
+    out.push(escaped(n))
+  }
+  out.join(", ")
+}
+
+private fn escaped(s: String) -> String {
+  var out = s.replace("\\", "\\\\")
+  for c in [",", "+", "\"", "<", ">", ";", "="] {
+    out = out.replace(c, "\\{c}")
+  }
+  let b = out.to_bytes()
+  var clean: List[String] = []
+  var from = 0
+  for i in 0..b.len() {
+    // A line break or a zero inside a name could fake a line in a log.
+    if b.byte(i) < 32 or b.byte(i) == 127 {
+      clean.push(out.slice(from, i))
+      clean.push("\\{hex2(b.byte(i))}")
+      from = i + 1
+    }
+  }
+  clean.push(out.slice(from, out.len()))
+  clean.join("")
+}
+
+let NAME_OIDS = {
+  "CN": "2.5.4.3",
+  "SN": "2.5.4.4",
+  "serialNumber": "2.5.4.5",
+  "C": "2.5.4.6",
+  "L": "2.5.4.7",
+  "ST": "2.5.4.8",
+  "street": "2.5.4.9",
+  "O": "2.5.4.10",
+  "OU": "2.5.4.11",
+  "title": "2.5.4.12",
+  "postalCode": "2.5.4.17",
+  "GN": "2.5.4.42",
+  "UID": "0.9.2342.19200300.100.1.1",
+  "DC": "0.9.2342.19200300.100.1.25",
+  "emailAddress": "1.2.840.113549.1.9.1"
+}
+
+private fn short_name(oid: String) -> String {
+  key_of(NAME_OIDS, oid) ?? oid
+}
+
+private fn read_name(d: Der) -> Name! {
+  var out: List[Attribute] = []
+  var at = 0
+  for set in items_of(d, 0x30, "a name") {
+    let members = items_of(set, 0x31, "a part of a name")
+    if members.len() == 0 {
+      bad("a name has an empty part")?
+    }
+    for m in members {
+      let pair = items_of(m, 0x30, "a name's attribute")
+      if pair.len() != 2 {
+        bad("a name's attribute isn't a type and a value")?
+      }
+
+      // RFC 4514: a value that isn't text is written # and its hex.
+      var text = "#{pair[1].raw.hex()}"
+      match string_text(pair[1]) {
+        some(t) -> text = t
+        none -> {
+          if is_text_tag(pair[1].tag) {
+            bad("a name holds text that isn't valid in its type")?
+          }
+        }
+      }
+      out.push(Attribute(der_oid(pair[0])?, text, at))
+    }
+    at += 1
+  }
+  Name(out, d.raw)
+}
+
+/*
+  A name to put in a certificate, from its attributes in order:
+
+    x509.name([["C", "CA"], ["O", "Shop"], ["CN", "Montreal Test CA"]])
+
+  Short names or object identifiers. Invalid for an unknown short name, or
+  a country that isn't two letters.
+*/
+fn name(attributes: List[List[String]]) -> Name! {
+  var parts: List[Bytes] = []
+  for a in attributes {
+    if a.len() != 2 {
+      bad("a name's attribute is [\"CN\", \"value\"], a type and a value")?
+    }
+    let oid = NAME_OIDS[a[0]] ?? a[0]
+    let kind = write_oid(oid)
+
+    // Country codes and domain parts have string types of their own.
+    var value = write_text(a[1])
+    if oid == "2.5.4.6" {
+      if a[1].len() != 2 {
+        bad("a country is two letters, like \"CA\"")?
+      }
+      value = write_der(0x13, a[1].to_bytes())
+    }
+    if oid == "0.9.2342.19200300.100.1.25" or oid == "1.2.840.113549.1.9.1" {
+      value = write_der(0x16, a[1].to_bytes())
+    }
+    parts.push(write_der(0x31, write_seq([kind, value])))
+  }
+  read_name(der(write_seq(parts))?)
+}
+
+// ================================================================ public keys and signatures
+
+let RSA = "1.2.840.113549.1.1.1"
+let EC = "1.2.840.10045.2.1"
+let P256 = "1.2.840.10045.3.1.7"
+let ED25519 = "1.3.101.112"
+let RSA_SHA256 = "1.2.840.113549.1.1.11"
+let ECDSA_SHA256 = "1.2.840.10045.4.3.2"
+
+// Algorithms this package names in messages, whether it can check them or not.
+let ALGORITHMS = {
+  "RSA": "1.2.840.113549.1.1.1",
+  "MD5 with RSA": "1.2.840.113549.1.1.4",
+  "SHA-1 with RSA": "1.2.840.113549.1.1.5",
+  "RSA-PSS": "1.2.840.113549.1.1.10",
+  "SHA-256 with RSA": "1.2.840.113549.1.1.11",
+  "SHA-384 with RSA": "1.2.840.113549.1.1.12",
+  "SHA-512 with RSA": "1.2.840.113549.1.1.13",
+  "DSA": "1.2.840.10040.4.1",
+  "ECDSA": "1.2.840.10045.2.1",
+  "ECDSA with SHA-1": "1.2.840.10045.4.1",
+  "ECDSA with SHA-256": "1.2.840.10045.4.3.2",
+  "ECDSA with SHA-384": "1.2.840.10045.4.3.3",
+  "ECDSA with SHA-512": "1.2.840.10045.4.3.4",
+  "P-256": "1.2.840.10045.3.1.7",
+  "P-384": "1.3.132.0.34",
+  "P-521": "1.3.132.0.35",
+  "Ed25519": "1.3.101.112",
+  "Ed448": "1.3.101.113",
+  "ML-DSA-44": "2.16.840.1.101.3.4.3.17",
+  "ML-DSA-65": "2.16.840.1.101.3.4.3.18",
+  "ML-DSA-87": "2.16.840.1.101.3.4.3.19"
+}
+
+// An algorithm's name, or its object identifier when it's not a known one.
+fn algorithm_name(oid: String) -> String {
+  key_of(ALGORITHMS, oid) ?? oid
+}
+
+// An AlgorithmIdentifier: which algorithm, its parameters, and its DER.
+type Algorithm {
+  oid: String = ""
+
+  // The parameters' DER, empty when there are none.
+  params: Bytes = "".to_bytes()
+  raw: Bytes = "".to_bytes()
+
+  fn name(self) -> String {
+    algorithm_name(self.oid)
+  }
+}
+
+// No parameters, or for RSA the NULL its standards ask for.
+private fn is_plain(a: Algorithm, rsa: Bool) -> Bool {
+  a.params.len() == 0 or rsa and a.params.hex() == "0500"
+}
+
+private fn read_algorithm(d: Der) -> Algorithm! {
+  let items = items_of(d, 0x30, "an algorithm")
+  if items.len() < 1 or items.len() > 2 {
+    bad("an algorithm isn't an identifier and its parameters")?
+  }
+  let params = if items.len() == 2 { items[1].raw } else { "".to_bytes() }
+  Algorithm(der_oid(items[0])?, params, d.raw)
+}
+
+/*
+  A public key. `kind` is "rsa", "p256" or "ed25519", or "" for one this
+  package can read around but not use (P-384, DSA...); `der` is its
+  SubjectPublicKeyInfo.
+*/
+type PublicKey {
+  kind: String = ""
+  algorithm: Algorithm = Algorithm()
+
+  // 2048, 3072, 4096... for RSA; 256 for the others; 0 when unknown.
+  bits: Int = 0
+
+  // The key itself: P-256's point (0x04, x, y), Ed25519's 32 bytes, RSA's
+  // modulus and exponent as DER.
+  key: Bytes = "".to_bytes()
+  der: Bytes = "".to_bytes()
+
+  // "-----BEGIN PUBLIC KEY-----", what std/crypto's functions take.
+  fn pem(self) -> String {
+    pem("PUBLIC KEY", self.der)
+  }
+
+  // Whether both are the same key.
+  fn same(self, other: PublicKey) -> Bool {
+    self.der == other.der or self.kind != "" and self.kind == other.kind and self.key == other.key
+  }
+
+  // "RSA 2048", "P-256", "Ed25519", or an algorithm's name.
+  fn text(self) -> String {
+    match self.kind {
+      "rsa" -> "RSA {self.bits}"
+      "p256" -> "P-256"
+      "ed25519" -> "Ed25519"
+      _ -> self.algorithm.name()
+    }
+  }
+
+  /*
+    Whether `signature` signs `data`, by the algorithm this kind of key
+    signs with here: RSA PKCS#1 v1.5 or ECDSA (in DER) with SHA-256, or
+    Ed25519. false for anything malformed, and for a key of another kind.
+  */
+  fn verify(self, data: Bytes, signature: Bytes) -> Bool {
+    match self.kind {
+      "rsa" -> crypto.rsa_verify(self.pem(), data, signature)
+      "p256" -> {
+        let raw = ecdsa_raw(signature) ?? "".to_bytes()
+        raw.len() == 64 and crypto.p256_verify(self.pem(), data, raw)
+      }
+      "ed25519" -> signature.len() == 64 and is_point_text(signature.slice(0, 32)) and crypto.ed25519_verify(self.key, data, signature)
+      _ -> false
+    }
+  }
+}
+
+/*
+  A public key from its DER (a SubjectPublicKeyInfo). Invalid when it's
+  malformed, or a P-256 point that isn't on the curve; a kind of key this
+  package can't use is read with `kind` "".
+*/
+fn public_key(data: Bytes) -> PublicKey! {
+  read_public_key(der(data)?)
+}
+
+// A public key from PEM: "PUBLIC KEY", or PKCS#1's "RSA PUBLIC KEY".
+fn public_key_pem(text: String) -> PublicKey! {
+  for b in pem_blocks(text) {
+    if b.label == "PUBLIC KEY" {
+      return public_key(b.der)
+    }
+    if b.label == "RSA PUBLIC KEY" {
+      return public_key(write_seq([rsa_algorithm(), write_bits(b.der)]))
+    }
+  }
+  Invalid("x509: there's no public key in the text", {"reason": "malformed"})
+}
+
+private fn rsa_algorithm() -> Bytes {
+  write_seq([known_oid(RSA), write_der(0x05, "".to_bytes())])
+}
+
+private fn read_public_key(d: Der) -> PublicKey! {
+  let items = items_of(d, 0x30, "a public key")
+  if items.len() != 2 {
+    bad("a public key isn't an algorithm and a key")?
+  }
+  let algorithm = read_algorithm(items[0])
+  let bits = bit_string(items[1], "a public key")
+
+  if algorithm.oid == RSA {
+    whole_bits(items[1], "a public key")
+    if not is_plain(algorithm, true) {
+      bad("an RSA key has unexpected parameters")?
+    }
+    return PublicKey("rsa", algorithm, rsa_bits(bits)?, bits, d.raw)
+  }
+
+  if algorithm.oid == EC and algorithm.params == known_oid(P256) {
+    let point = whole_bits(items[1], "a public key")
+    let text = crypto.p256_from_point(point) catch ""
+    let whole = crypto.p256_point(text) catch "".to_bytes()
+    if whole.len() != 65 {
+      bad("a P-256 key isn't a point on the curve")?
+    }
+    return PublicKey("p256", algorithm, 256, whole, d.raw)
+  }
+
+  if algorithm.oid == ED25519 {
+    let key = whole_bits(items[1], "a public key")
+    if not is_plain(algorithm, false) or key.len() != 32 {
+      bad("an Ed25519 key is 32 bytes, without parameters")?
+    }
+    if not is_point_text(key) {
+      bad("an Ed25519 key isn't in the form RFC 8032 gives it")?
+    }
+    if is_small_order(key) {
+      bad("an Ed25519 key that anyone can sign for (a point of small order)")?
+    }
+    return PublicKey("ed25519", algorithm, 256, key, d.raw)
+  }
+  PublicKey(algorithm: algorithm, key: bits, der: d.raw)
+}
+
+// The Ed25519 points of order 1, 2, 4 and 8, in all their encodings (the
+// top bit apart): some signatures hold for them whatever was signed.
+let SMALL_ORDER = [
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+]
+
+private fn is_small_order(key: Bytes) -> Bool {
+  has(SMALL_ORDER, (key.slice(0, 31) + byte_list([key.byte(31) & 127])).hex())
+}
+
+// Whether 32 bytes write an Ed25519 point the one way RFC 8032 allows: its
+// number below 2^255 - 19, and no sign for the points that have none.
+// (Monocypher, behind std/crypto, lets the others through.)
+private fn is_point_text(b: Bytes) -> Bool {
+  let sign = b.byte(31) >= 128
+  let text = (b.slice(0, 31) + byte_list([b.byte(31) & 127])).hex()
+  if sign and (text == SMALL_ORDER[1] or text == SMALL_ORDER[4]) {
+    return false
+  }
+  not (text.slice(2, 64) == SMALL_ORDER[5].slice(2, 64) and b.byte(0) >= 0xED)
+}
+
+// The size of an RSA key, from its modulus and exponent.
+private fn rsa_bits(b: Bytes) -> Int! {
+  let items = items_of(der(b)?, 0x30, "an RSA key")
+  if items.len() != 2 {
+    bad("an RSA key isn't a modulus and an exponent")?
+  }
+  let n = integer_bytes(items[0], "an RSA modulus")
+  let e = integer_bytes(items[1], "an RSA exponent")
+  if n.byte(0) >= 128 or n.byte(n.len() - 1) % 2 == 0 {
+    bad("an RSA modulus is negative or even")?
+  }
+  if e.byte(0) >= 128 or e.len() > 5 or bits_of(e) < 3 or e.byte(e.len() - 1) % 2 == 0 {
+    bad("an RSA exponent isn't an odd number from 3 to 2^32")?
+  }
+
+  let digits = without_zeros(n)
+  var bits = digits.len() * 8
+  var top = digits.byte(0)
+  while top < 128 {
+    bits -= 1
+    top = top << 1
+  }
+  bits
+}
+
+/*
+  An ECDSA signature in DER as r and s, 32 bytes each: none when it isn't
+  exactly one strict encoding of two positive numbers of at most 32 bytes.
+  (Lenient readers accept several encodings of one signature.)
+*/
+fn ecdsa_raw(signature: Bytes) -> Bytes? {
+  match ecdsa_parts(signature) {
+    ok(b) -> b
+    err(_) -> none
+  }
+}
+
+private fn ecdsa_parts(signature: Bytes) -> Bytes! {
+  let items = items_of(der(signature)?, 0x30, "a signature")
+  if items.len() != 2 {
+    bad("an ECDSA signature isn't two numbers")?
+  }
+  var out = "".to_bytes()
+  for d in items {
+    let n = integer_bytes(d, "a signature's number")
+    let digits = without_zeros(n)
+    if n.byte(0) >= 128 or digits.len() == 0 or digits.len() > 32 {
+      bad("a signature's number is out of range")?
+    }
+    out = out + zeros(32 - digits.len()) + digits
+  }
+  out
+}
+
+// r and s, 32 bytes each, as a DER signature. Invalid when it isn't 64 bytes.
+fn ecdsa_der(raw: Bytes) -> Bytes! {
+  if raw.len() != 64 {
+    bad("an ECDSA P-256 signature is 64 bytes, r and s")?
+  }
+  write_seq([write_integer(raw.slice(0, 32)), write_integer(raw.slice(32, 64))])
+}
+
+/*
+  Checks that `signature` signs `data` with `key` by `algorithm`, exactly:
+  the algorithm must be the key's. Failures have the reason "algorithm"
+  (one this package can't check) or "signature".
+*/
+private fn check_signature(key: PublicKey, algorithm: Algorithm, data: Bytes, signature: Bytes) -> ! {
+  let kinds = {RSA_SHA256: "rsa", ECDSA_SHA256: "p256", ED25519: "ed25519"}
+  let wanted = kinds[algorithm.oid] ?? ""
+  if wanted == "" {
+    refuse("algorithm", "signatures with {algorithm.name()} can't be checked: SHA-256 with RSA, ECDSA P-256 with SHA-256 and Ed25519 can")?
+  }
+  if key.kind == "" {
+    refuse("algorithm", "keys of the kind {key.text()} can't be used: RSA, P-256 and Ed25519 can")?
+  }
+  if key.kind != wanted or not is_plain(algorithm, wanted == "rsa") {
+    refuse("signature", "signed with {algorithm.name()}, which isn't what a {key.text()} key signs with")?
+  }
+  if not key.verify(data, signature) {
+    refuse("signature", "the signature isn't valid")?
+  }
+}
+
+private fn refuse(reason: String, what: String) -> ! {
+  return Unauthorized("x509: {what}", {"reason": reason})
+}
+
+// ================================================================ certificates
+
+// One extension: its object identifier, whether whoever doesn't know it
+// must refuse the certificate, and its DER.
+type Extension {
+  oid: String
+  critical: Bool = false
+  value: Bytes = "".to_bytes()
+}
+
+let EXT_SUBJECT_KEY_ID = "2.5.29.14"
+let EXT_KEY_USAGE = "2.5.29.15"
+let EXT_SUBJECT_ALT_NAME = "2.5.29.17"
+let EXT_BASIC_CONSTRAINTS = "2.5.29.19"
+let EXT_NAME_CONSTRAINTS = "2.5.29.30"
+let EXT_CRL_POINTS = "2.5.29.31"
+let EXT_POLICIES = "2.5.29.32"
+let EXT_AUTHORITY_KEY_ID = "2.5.29.35"
+let EXT_USAGES = "2.5.29.37"
+let EXT_AUTHORITY_INFO = "1.3.6.1.5.5.7.1.1"
+
+// Key usage bits, by their names in RFC 5280.
+let KEY_USAGES = ["digitalSignature", "contentCommitment", "keyEncipherment", "dataEncipherment", "keyAgreement", "keyCertSign", "cRLSign", "encipherOnly", "decipherOnly"]
+
+// What a certificate may be used for (extended key usage), by short name.
+let USAGES = {
+  "any": "2.5.29.37.0",
+  "server": "1.3.6.1.5.5.7.3.1",
+  "client": "1.3.6.1.5.5.7.3.2",
+  "code": "1.3.6.1.5.5.7.3.3",
+  "email": "1.3.6.1.5.5.7.3.4",
+  "time": "1.3.6.1.5.5.7.3.8",
+  "ocsp": "1.3.6.1.5.5.7.3.9"
+}
+
+/*
+  A certificate, read. Everything RFC 5280 defines for checking a chain is
+  in fields; any other extension is in `extensions`, as DER.
+*/
+type Certificate {
+  // The whole certificate, and the part of it that's signed.
+  der: Bytes = "".to_bytes()
+  signed: Bytes = "".to_bytes()
+
+  // 1, 2 or 3.
+  version: Int = 0
+
+  // The serial number, big-endian (hex: `serial_text()`).
+  serial: Bytes = "".to_bytes()
+  issuer: Name = Name()
+  subject: Name = Name()
+
+  // Seconds since 1970, both included.
+  not_before: Int = 0
+  not_after: Int = 0
+  public_key: PublicKey = PublicKey()
+  signature_algorithm: Algorithm = Algorithm()
+  signature: Bytes = "".to_bytes()
+  extensions: List[Extension] = []
+
+  // Who the certificate is for (subject alternative names). Addresses are
+  // 4 or 16 bytes; `ip_text` writes them.
+  dns_names: List[String] = []
+  ips: List[Bytes] = []
+  emails: List[String] = []
+  uris: List[String] = []
+
+  // Names of other kinds are in the certificate too.
+  has_other_names: Bool = false
+  directory_names: List[Name] = []
+
+  // Basic constraints: whether it may sign certificates, and how many
+  // authorities may be below it (-1: any number).
+  has_basic_constraints: Bool = false
+  ca: Bool = false
+  path_len: Int = -1
+
+  // Key usage: `key_usages()` names the bits.
+  has_key_usage: Bool = false
+  key_usage: Int = 0
+
+  // Extended key usage, as object identifiers; empty: not limited.
+  usages: List[String] = []
+
+  subject_key_id: Bytes = "".to_bytes()
+  authority_key_id: Bytes = "".to_bytes()
+
+  // What names certificates below this authority may hold.
+  has_name_constraints: Bool = false
+  permitted: List[GeneralName] = []
+  excluded: List[GeneralName] = []
+
+  // Where to ask whether it was revoked, and for its issuer.
+  crl_urls: List[String] = []
+  ocsp_urls: List[String] = []
+  issuer_urls: List[String] = []
+  policies: List[String] = []
+
+  // Critical extensions this package doesn't act on (addresses to ask about
+  // revocation are among them): `verify` refuses them.
+  unknown_critical: List[String] = []
+
+  fn pem(self) -> String {
+    pem("CERTIFICATE", self.der)
+  }
+
+  // The SHA-256 of the certificate, as browsers show it, in lowercase hex.
+  fn fingerprint(self) -> String {
+    crypto.sha256(self.der).hex()
+  }
+
+  fn serial_text(self) -> String {
+    self.serial.hex()
+  }
+
+  // Whether the subject and the issuer are the same name.
+  fn is_self_issued(self) -> Bool {
+    self.subject.same(self.issuer)
+  }
+
+  fn extension(self, oid: String) -> Extension? {
+    for e in self.extensions {
+      if e.oid == oid {
+        return e
+      }
+    }
+    none
+  }
+
+  // ["digitalSignature", "keyCertSign"]; [] when it doesn't say.
+  fn key_usages(self) -> List[String] {
+    var out: List[String] = []
+    for i in 0..KEY_USAGES.len() {
+      if self.key_usage & (1 << i) != 0 {
+        out.push(KEY_USAGES[i])
+      }
+    }
+    out
+  }
+
+  // Whether its extended key usage allows "server", "client", "code"... or
+  // an object identifier. One that doesn't say allows everything.
+  fn allows(self, usage: String) -> Bool {
+    let oid = USAGES[usage] ?? usage
+    self.usages.len() == 0 or has(self.usages, oid) or has(self.usages, "2.5.29.37.0")
+  }
+
+  // Whether `at` (seconds since 1970) is within its dates.
+  fn is_valid_at(self, at: Int) -> Bool {
+    at >= self.not_before and at <= self.not_after
+  }
+
+  /*
+    Whether the certificate is for this host name or IP address: "shop.example",
+    "192.0.2.10", "2001:db8::1". Only the subject alternative names count,
+    never the common name. "*.shop.example" is for one label more, like
+    "www.shop.example".
+  */
+  fn is_for(self, host: String) -> Bool {
+    match parse_ip(host) {
+      some(ip) -> {
+        for x in self.ips {
+          if x == ip {
+            return true
+          }
+        }
+        false
+      }
+      none -> {
+        for pattern in self.dns_names {
+          if host_matches(pattern, host) {
+            return true
+          }
+        }
+        false
+      }
+    }
+  }
+
+  // Fails unless `issuer` is an authority whose key signed this certificate.
+  // It checks neither dates nor names: `verify` does everything.
+  fn check_signed_by(self, issuer: Certificate) -> ! {
+    check_may_sign(issuer)?
+    check_signature(issuer.public_key, self.signature_algorithm, self.signed, self.signature)?
+  }
+
+  // A few lines for people.
+  fn text(self) -> String {
+    let names = self.names()
+    let who = if names.len() > 0 { "\n  for: {names.join(", ")}" } else { "" }
+    let kind = if self.ca { " (authority)" } else { "" }
+    "{self.subject.text()}{kind}{who}\n  issued by: {self.issuer.text()}\n  valid: {time_text(self.not_before)} to {time_text(self.not_after)}\n  key: {self.public_key.text()}, signed with {self.signature_algorithm.name()}\n  serial: {self.serial_text()}"
+  }
+
+  // The subject alternative names as text, of every kind.
+  fn names(self) -> List[String] {
+    var out = self.dns_names
+    for ip in self.ips {
+      out.push(ip_text(ip))
+    }
+    for e in self.emails {
+      out.push(e)
+    }
+    for u in self.uris {
+      out.push(u)
+    }
+    out
+  }
+}
+
+/*
+  Reads one certificate from its DER. Invalid (reason "malformed") when it
+  isn't one, whether or not anyone would trust it: `verify` decides that.
+*/
+fn parse(data: Bytes) -> Certificate! {
+  if data.len() > MAX_DER {
+    bad("the certificate is larger than {MAX_DER} bytes")?
+  }
+  let outer = items_of(der(data)?, 0x30, "a certificate")
+  if outer.len() != 3 {
+    bad("a certificate isn't its content, an algorithm and a signature")?
+  }
+
+  let items = items_of(outer[0], 0x30, "a certificate's content")
+  var c = Certificate(der: data, signed: outer[0].raw, version: 1)
+  var i = 0
+
+  if items.len() > 0 and items[0].tag == 0xA0 {
+    let version = der_small_int(der(items[0].content)?, "the version")
+    if version != 1 and version != 2 {
+      bad("a certificate of version {version + 1}")?
+    }
+    c.version = version + 1
+    i = 1
+  }
+  if items.len() < i + 6 {
+    bad("a certificate's content is incomplete")?
+  }
+
+  c.serial = integer_bytes(items[i], "the serial number")
+  if c.serial.byte(0) >= 128 {
+    bad("the serial number is negative")?
+  }
+  if c.serial.len() > 21 {
+    bad("the serial number is longer than 20 bytes")?
+  }
+
+  // The algorithm is written twice, once inside what's signed: they must
+  // be the same, or it could be swapped.
+  c.signature_algorithm = read_algorithm(outer[1])
+  if items[i + 1].raw != outer[1].raw {
+    bad("the two signature algorithms in the certificate differ")?
+  }
+  c.signature = whole_bits(outer[2], "the signature")
+  c.issuer = read_name(items[i + 2])
+  if c.issuer.is_empty() {
+    bad("the certificate has no issuer")?
+  }
+
+  let dates = items_of(items[i + 3], 0x30, "the dates")
+  if dates.len() != 2 {
+    bad("the dates aren't a start and an end")?
+  }
+  c.not_before = der_time(dates[0])
+  c.not_after = der_time(dates[1])
+  c.subject = read_name(items[i + 4])
+  c.public_key = read_public_key(items[i + 5])
+
+  // Then, in this order: two identifiers nobody uses, and the extensions.
+  var last = 0
+  for k in i + 6..items.len() {
+    let d = items[k]
+    if d.tag == 0xA3 and last < 3 and c.version == 3 {
+      c = read_extensions(c, der(d.content)?)
+      last = 3
+    } else if (d.tag == 0x81 and last < 1 or d.tag == 0x82 and last < 2) and c.version > 1 {
+      last = d.number
+    } else {
+      bad("unexpected data after the public key")?
+    }
+  }
+
+  // Some old roots have the serial number 0; nothing else may.
+  if without_zeros(c.serial).len() == 0 and not c.is_self_issued() {
+    bad("the serial number is zero")?
+  }
+  if c.subject.is_empty() and c.ca {
+    bad("an authority without a name")?
+  }
+  c
+}
+
+// The first certificate in PEM text.
+fn parse_pem(text: String) -> Certificate! {
+  parse_bundle(text)[0]
+}
+
+// Every certificate in PEM text, in order (a chain, a file of roots); other
+// blocks, like a private key, are skipped. Invalid when there's none.
+fn parse_bundle(text: String) -> List[Certificate]! {
+  var out: List[Certificate] = []
+  for b in pem_blocks(text) {
+    if b.label == "CERTIFICATE" {
+      out.push(parse(b.der)?)
+    }
+  }
+  if out.len() == 0 {
+    bad("there's no certificate in the text")?
+  }
+  out
+}
+
+// ---------------------------------------------------------------- extensions
+
+private fn read_extension_list(d: Der) -> List[Extension]! {
+  let items = items_of(d, 0x30, "the extensions")
+  if items.len() == 0 {
+    bad("an empty list of extensions")?
+  }
+
+  var out: List[Extension] = []
+  var seen: Map[String, Bool] = {}
+  for item in items {
+    let parts = items_of(item, 0x30, "an extension")
+    let n = parts.len()
+    if n < 2 or n > 3 or parts[n - 1].tag != 0x04 {
+      bad("an extension isn't an identifier and its bytes")?
+    }
+    let oid = der_oid(parts[0])
+    if seen.has(oid) {
+      bad("the extension {oid} is there twice")?
+    }
+    seen[oid] = true
+    let critical = if n == 3 { der_bool(parts[1], "critical")? } else { false }
+    out.push(Extension(oid, critical, parts[n - 1].content))
+  }
+  out
+}
+
+private fn read_extensions(cert: Certificate, d: Der) -> Certificate! {
+  var c = cert
+  c.extensions = read_extension_list(d)
+  for e in c.extensions {
+    if e.oid == EXT_BASIC_CONSTRAINTS {
+      c = read_basic_constraints(c, e)
+    } else if e.oid == EXT_KEY_USAGE {
+      c = read_key_usage(c, e)
+    } else if e.oid == EXT_SUBJECT_ALT_NAME {
+      c = read_alt_names(c, e)
+    } else if e.oid == EXT_USAGES {
+      c.usages = read_usages(e)
+    } else if e.oid == EXT_NAME_CONSTRAINTS {
+      c = read_name_constraints(c, e)
+    } else if e.oid == EXT_SUBJECT_KEY_ID {
+      let id = der(e.value)
+      if id.tag != 0x04 {
+        bad("the subject key identifier isn't bytes")?
+      }
+      c.subject_key_id = id.content
+    } else if e.oid == EXT_AUTHORITY_KEY_ID {
+      for part in items_of(der(e.value)?, 0x30, "the authority key identifier") {
+        if part.tag == 0x80 {
+          c.authority_key_id = part.content
+        }
+      }
+    } else if e.oid == EXT_AUTHORITY_INFO {
+      c = read_authority_info(c, e)
+    } else if e.oid == EXT_CRL_POINTS {
+      c.crl_urls = read_crl_points(e)
+    } else if e.oid == EXT_POLICIES {
+      for p in items_of(der(e.value)?, 0x30, "the policies") {
+        let parts = items_of(p, 0x30, "a policy")
+        if parts.len() == 0 {
+          bad("an empty policy")?
+        }
+        c.policies.push(der_oid(parts[0])?)
+      }
+    } else if e.critical {
+      c.unknown_critical.push(e.oid)
+    }
+
+    // These are only read, for the caller: critical, they ask for more.
+    if e.critical and has([EXT_SUBJECT_KEY_ID, EXT_AUTHORITY_KEY_ID, EXT_AUTHORITY_INFO, EXT_CRL_POINTS], e.oid) {
+      c.unknown_critical.push(e.oid)
+    }
+  }
+  c
+}
+
+private fn read_basic_constraints(cert: Certificate, e: Extension) -> Certificate! {
+  var c = cert
+  let items = items_of(der(e.value)?, 0x30, "the basic constraints")
+  c.has_basic_constraints = true
+  var i = 0
+  if items.len() > 0 and items[0].tag == 0x01 {
+    c.ca = der_bool(items[0], "the authority flag")
+    i = 1
+  }
+  if items.len() > i {
+    c.path_len = der_small_int(items[i], "the path length")
+    i += 1
+  }
+  if items.len() > i {
+    bad("the basic constraints have more than a flag and a length")?
+  }
+  c
+}
+
+private fn read_key_usage(cert: Certificate, e: Extension) -> Certificate! {
+  var c = cert
+  let b = bit_string(der(e.value)?, "the key usage")
+  c.has_key_usage = true
+  for i in 0..KEY_USAGES.len() {
+    if i / 8 < b.len() and b.byte(i / 8) & (128 >> (i % 8)) != 0 {
+      c.key_usage |= 1 << i
+    }
+  }
+  if c.key_usage == 0 {
+    bad("a key usage that allows nothing")?
+  }
+  c
+}
+
+private fn read_usages(e: Extension) -> List[String]! {
+  var out: List[String] = []
+  for d in items_of(der(e.value)?, 0x30, "the extended key usage") {
+    out.push(der_oid(d)?)
+  }
+  if out.len() == 0 {
+    bad("an extended key usage that allows nothing")?
+  }
+  out
+}
+
+private fn read_alt_names(cert: Certificate, e: Extension) -> Certificate! {
+  var c = cert
+  let items = items_of(der(e.value)?, 0x30, "the alternative names")
+  if items.len() == 0 {
+    bad("an empty list of alternative names")?
+  }
+  for d in items {
+    let g = read_general_name(d, false)
+    match g.kind {
+      "dns" -> c.dns_names.push(g.text)
+      "ip" -> c.ips.push(g.data)
+      "email" -> c.emails.push(g.text)
+      "uri" -> c.uris.push(g.text)
+      "directory" -> c.directory_names.push(g.name)
+      _ -> c.has_other_names = true
+    }
+  }
+  c
+}
+
+private fn read_authority_info(cert: Certificate, e: Extension) -> Certificate! {
+  var c = cert
+  for item in items_of(der(e.value)?, 0x30, "the authority information") {
+    let parts = items_of(item, 0x30, "an authority's address")
+    if parts.len() != 2 {
+      bad("an authority's address isn't a kind and a place")?
+    }
+    let kind = der_oid(parts[0])
+    if parts[1].tag == 0x86 {
+      let url = ascii_text(parts[1].content) ?? ""
+      if kind == "1.3.6.1.5.5.7.48.1" {
+        c.ocsp_urls.push(url)
+      }
+      if kind == "1.3.6.1.5.5.7.48.2" {
+        c.issuer_urls.push(url)
+      }
+    }
+  }
+  c
+}
+
+// The URLs of the revocation lists: distribution point, [0], [0], [6].
+private fn read_crl_points(e: Extension) -> List[String]! {
+  var out: List[String] = []
+  for point in items_of(der(e.value)?, 0x30, "the revocation lists") {
+    for part in items_of(point, 0x30, "a revocation list's place") {
+      if part.tag != 0xA0 {
+        continue
+      }
+      for full in der_items(part.content) {
+        if full.tag != 0xA0 {
+          continue
+        }
+        for g in der_items(full.content) {
+          if g.tag == 0x86 {
+            out.push(ascii_text(g.content) ?? "")
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+// ================================================================ general names, hosts and addresses
+
+/*
+  A name of one of X.509's kinds: "dns", "email" and "uri" (`text`), "ip"
+  (`data`, with its mask after it in a constraint), "directory" (`name`),
+  "other".
+*/
+type GeneralName {
+  kind: String
+  text: String = ""
+  data: Bytes = "".to_bytes()
+  name: Name = Name()
+}
+
+// `constraint`: an address comes with its mask, and a host can start with
+// a dot or be empty.
+private fn read_general_name(d: Der, constraint: Bool) -> GeneralName! {
+  match d.tag {
+    0x81 -> {
+      let s = ascii_text(d.content) ?? ""
+      if s.to_bytes() != d.content or not constraint and not is_email(s) {
+        bad("\"{escaped(s)}\" isn't an email address")?
+      }
+      GeneralName(kind: "email", text: s)
+    }
+    0x82 -> {
+      let s = ascii_text(d.content) ?? "\n"
+      let host = if constraint and s.starts_with(".") { s.slice(1, s.len()) } else { s }
+      if not (constraint and s == "") and not is_host(host, not constraint) {
+        bad("\"{escaped(s)}\" isn't a host name")?
+      }
+      GeneralName(kind: "dns", text: s)
+    }
+    0x86 -> {
+      let s = ascii_text(d.content) ?? ""
+      if s == "" {
+        bad("a URI is empty or isn't ASCII")?
+      }
+      GeneralName(kind: "uri", text: s)
+    }
+    0x87 -> {
+      let n = d.content.len()
+      let size = if constraint { n / 2 } else { n }
+      if size != 4 and size != 16 or constraint and (n % 2 != 0 or not is_mask(d.content.slice(size, n))) {
+        bad("an IP address is 4 or 16 bytes, and so is its mask")?
+      }
+      GeneralName(kind: "ip", data: d.content)
+    }
+    0xA4 -> GeneralName(kind: "directory", name: read_name(der(d.content)?)?)
+    _ -> {
+      if d.tag & 0xC0 != 0x80 or d.number > 8 {
+        bad("a name of an unknown kind")?
+      }
+      GeneralName(kind: "other", data: d.raw)
+    }
+  }
+}
+
+private fn is_email(s: String) -> Bool {
+  let parts = s.split("@")
+  parts.len() == 2 and parts[0] != "" and is_host(parts[1], false)
+}
+
+// Ones, then zeros.
+private fn is_mask(b: Bytes) -> Bool {
+  var ended = false
+  for i in 0..b.len() * 8 {
+    let bit = (b.byte(i / 8) >> (7 - i % 8)) & 1
+    if bit == 1 and ended {
+      return false
+    }
+    ended = bit == 0
+  }
+  true
+}
+
+// Whether `s` is a host name: labels of letters, digits, hyphens and (as
+// real ones have) underscores. `star`: the first label may be "*".
+private fn is_host(s: String, star: Bool) -> Bool {
+  if s.len() == 0 or s.len() > 253 {
+    return false
+  }
+  let labels = s.split(".")
+  for i in 0..labels.len() {
+    let label = labels[i]
+    if i == 0 and star and label == "*" and labels.len() > 1 {
+      continue
+    }
+    if label.len() == 0 or label.len() > 63 or label.starts_with("-") or label.ends_with("-") {
+      return false
+    }
+    for k in 0..label.len() {
+      let c = label.byte(k)
+      if not (c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 45 or c == 95) {
+        return false
+      }
+    }
+  }
+
+  // Not an address: "192.0.2.1" is no host name.
+  let ip = parse_ip(s) ?? "".to_bytes()
+  ip.len() == 0
+}
+
+/*
+  Whether the DNS name in a certificate covers a host. The case of letters
+  doesn't count, nor a dot at the end of the host. A star stands for exactly
+  one whole label at the start, with at least two labels after it: "*.com"
+  covers nothing.
+*/
+fn host_matches(pattern: String, host: String) -> Bool {
+  let h = lower_ascii(if host.ends_with(".") { host.slice(0, host.len() - 1) } else { host })
+  let p = lower_ascii(pattern)
+  if not is_host(h, false) or not is_host(p, true) {
+    return false
+  }
+  if not p.starts_with("*.") {
+    return p == h
+  }
+  let rest = p.slice(1, p.len())
+  let dot = h.find(".") ?? 0
+  dot > 0 and rest.split(".").len() > 2 and h.slice(dot, h.len()) == rest
+}
+
+/*
+  An IP address's 4 or 16 bytes from its text: "192.0.2.10", "2001:db8::1",
+  "::ffff:192.0.2.10", with or without [ ]. none when it isn't one.
+*/
+fn parse_ip(text: String) -> Bytes? {
+  if text.starts_with("[") and text.ends_with("]") and text.contains(":") {
+    return parse_ip6(text.slice(1, text.len() - 1))
+  }
+  if text.contains(":") { parse_ip6(text) } else { parse_ip4(text) }
+}
+
+private fn parse_ip4(text: String) -> Bytes? {
+  let parts = text.split(".")
+  if parts.len() != 4 {
+    return none
+  }
+  var out: List[Int] = []
+  for p in parts {
+    let n = p.to_int() ?? -1
+    if n < 0 or n > 255 or "{n}" != p {
+      return none
+    }
+    out.push(n)
+  }
+  Bytes.from_list(out)
+}
+
+private fn parse_ip6(text: String) -> Bytes? {
+  let halves = text.split("::")
+  if halves.len() > 2 {
+    return none
+  }
+  let left = groups(halves[0], halves.len() == 1) ?? [-1]
+  let right = if halves.len() == 2 { groups(halves[1], true) ?? [-1] } else { [] }
+  let n = left.len() + right.len()
+  if n > 0 and (left.len() > 0 and left[0] < 0 or right.len() > 0 and right[0] < 0) {
+    return none
+  }
+  if halves.len() == 1 and n != 16 or halves.len() == 2 and n > 14 {
+    return none
+  }
+
+  var out = left
+  for _ in 0..16 - n {
+    out.push(0)
+  }
+  for b in right {
+    out.push(b)
+  }
+  Bytes.from_list(out)
+}
+
+// The bytes of "2001:db8" or, at the end, "ffff:192.0.2.1"; none when malformed.
+private fn groups(text: String, last: Bool) -> List[Int]? {
+  var out: List[Int] = []
+  if text == "" {
+    return out
+  }
+  let parts = text.split(":")
+  for i in 0..parts.len() {
+    let p = parts[i]
+    if last and i == parts.len() - 1 and p.contains(".") {
+      let four = parse_ip4(p) ?? "".to_bytes()
+      if four.len() == 0 {
+        return none
+      }
+      for k in 0..4 {
+        out.push(four.byte(k))
+      }
+      continue
+    }
+
+    if p.len() == 0 or p.len() > 4 {
+      return none
+    }
+    var n = 0
+    for k in 0..p.len() {
+      let d = hex_digit(p.byte(k))
+      if d < 0 {
+        return none
+      }
+      n = n * 16 + d
+    }
+    out.push(n >> 8)
+    out.push(n & 255)
+  }
+  out
+}
+
+private fn hex_digit(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  if c >= 65 and c <= 70 { c - 55 } else { -1 }
+}
+
+// An address's text: "192.0.2.10", or IPv6 as RFC 5952 writes it.
+fn ip_text(ip: Bytes) -> String {
+  if ip.len() == 4 {
+    return "{ip.byte(0)}.{ip.byte(1)}.{ip.byte(2)}.{ip.byte(3)}"
+  }
+  if ip.len() != 16 {
+    return ip.hex()
+  }
+
+  // The longest run of zero groups, from two on, becomes "::".
+  var best = -1
+  var best_len = 1
+  var run = 0
+  for i in 0..8 {
+    run = if ip.uint16_be(i * 2) == 0 { run + 1 } else { 0 }
+    if run > best_len {
+      best = i - run + 1
+      best_len = run
+    }
+  }
+
+  var out = ""
+  var i = 0
+  while i < 8 {
+    if i == best {
+      out = out + "::"
+      i += best_len
+      continue
+    }
+    if out != "" and not out.ends_with(":") {
+      out = out + ":"
+    }
+    let group = byte_list([ip.byte(i * 2), ip.byte(i * 2 + 1)]).hex()
+    var from = 0
+    while from < 3 and group.byte(from) == 48 {
+      from += 1
+    }
+    out = out + group.slice(from, 4)
+    i += 1
+  }
+  out
+}
+
+// ================================================================ checking a chain: verify
+
+/*
+  What `verify` checks a certificate against. The authorities you trust are
+  `roots`; without any, nothing is trusted.
+*/
+type Check {
+  roots: List[Certificate] = []
+
+  // Certificates that may link the certificate to a root: what the other
+  // side sent. They're never trusted by themselves, and can hold others.
+  intermediates: List[Certificate] = []
+
+  // The host name or IP address it must be for; "" to not check (then
+  // compare the names yourself).
+  name: String = ""
+
+  // What it's used for: "server", "client", "code", "email", "time",
+  // "ocsp", an object identifier, or "any".
+  usage: String = "server"
+
+  // The moment to check at, in seconds since 1970; 0: now.
+  at: Int = 0
+
+  // Authorities between the certificate and the root, at most.
+  max_intermediates: Int = 8
+
+  // RSA keys of fewer bits are refused.
+  min_rsa_bits: Int = 2048
+
+  // Signatures checked at most, whatever the intermediates: hostile ones
+  // can be linked in thousands of ways.
+  max_signatures: Int = 100
+}
+
+/*
+  Checks that `cert` can be trusted, and gives the chain it was trusted by,
+  from `cert` to the root. It must have, for itself and for every authority
+  up to a root: a valid signature, dates that hold, no critical extension
+  this package doesn't know, a use that fits, and for authorities the right
+  to sign, their limit on the chain's length and their limits on names.
+
+  A failure is Unauthorized, or Invalid for a malformed certificate, with
+  the field "reason": "expired", "not_yet_valid", "name", "usage",
+  "untrusted", "signature", "algorithm", "weak_key", "not_authority",
+  "path_length", "name_constraint", "critical", "too_complex".
+
+  It doesn't ask whether the certificate was revoked: `crl_urls` and
+  `ocsp_urls` say where to.
+*/
+fn verify(cert: Certificate, check: Check) -> List[Certificate]! {
+  let at = if check.at == 0 { time.now().unix() } else { check.at }
+  check_common(cert, check, at)?
+  check_leaf(cert, check)?
+
+  // A certificate that is itself trusted needs no signature.
+  for root in check.roots {
+    if root.der == cert.der {
+      return [cert]
+    }
+  }
+
+  // Depth first: `open` holds the chains still to extend.
+  var open: List[List[Certificate]] = [[cert]]
+  var left = open.len()
+  var signatures = 0
+  var comparisons = 0
+  var why: List[Error] = []
+  while left > 0 {
+    left -= 1
+    let chain = open[left]
+    let child = chain[chain.len() - 1]
+
+    for k in 0..check.roots.len() + check.intermediates.len() {
+      // Roots first: one of them ends the search at once.
+      let is_root = k < check.roots.len()
+      let issuer = if is_root { check.roots[k] } else { check.intermediates[k - check.roots.len()] }
+      if not issuer.subject.same(child.issuer) or in_chain(chain, issuer) {
+        continue
+      }
+      if not is_root and chain.len() > check.max_intermediates {
+        refuse("path_length", "more than {check.max_intermediates} authorities between the certificate and a root") catch e {
+          why.push(e)
+        }
+        continue
+      }
+      if signatures >= check.max_signatures {
+        refuse("too_complex", "no trusted chain found in {check.max_signatures} signatures")?
+      }
+
+      signatures += 1
+      comparisons += comparisons_of(chain, issuer)
+      if comparisons > MAX_COMPARISONS {
+        refuse("too_complex", "too many names and name constraints to compare")?
+      }
+      match check_link(chain, issuer, check, at) {
+        ok -> {
+          var longer = chain
+          longer.push(issuer)
+          if is_root {
+            return longer
+          }
+          if left < open.len() {
+            open[left] = longer
+          } else {
+            open.push(longer)
+          }
+          left += 1
+        }
+        err(e) -> why.push(e)
+      }
+    }
+  }
+
+  // What stopped a chain says more than "untrusted". A wrong signature often
+  // only means another authority of the same name, so it comes last.
+  for e in why {
+    if (e.fields["reason"] ?? "") != "signature" {
+      return e
+    }
+  }
+  if why.len() > 0 {
+    return why[0]
+  }
+  Unauthorized("x509: not signed by a trusted authority: the issuer is \"{cert.issuer.text()}\"", {"reason": "untrusted"})
+}
+
+// The same authority twice would make a loop: the same name and key.
+private fn in_chain(chain: List[Certificate], c: Certificate) -> Bool {
+  for x in chain {
+    if x.der == c.der or x.public_key.same(c.public_key) and x.subject.same(c.subject) and x.names().join("\n") == c.names().join("\n") {
+      return true
+    }
+  }
+  false
+}
+
+// What every certificate of a chain must satisfy by itself.
+private fn check_common(c: Certificate, check: Check, at: Int) -> ! {
+  let who = if c.subject.is_empty() { "the certificate" } else { "\"{c.subject.text()}\"" }
+  if c.unknown_critical.len() > 0 {
+    refuse("critical", "{who} has a critical extension this program doesn't know ({c.unknown_critical.join(", ")})")?
+  }
+  if at < c.not_before {
+    refuse("not_yet_valid", "{who} is only valid from {time_text(c.not_before)}")?
+  }
+  if at > c.not_after {
+    refuse("expired", "{who} expired on {time_text(c.not_after)}")?
+  }
+  if c.public_key.kind == "rsa" and c.public_key.bits < check.min_rsa_bits {
+    refuse("weak_key", "{who} has an RSA key of {c.public_key.bits} bits, fewer than {check.min_rsa_bits}")?
+  }
+  if is_weak(c.public_key) {
+    refuse("weak_key", "{who} has a key of a kind that isn't safe ({c.public_key.text()})")?
+  }
+  if not c.allows(check.usage) {
+    refuse("usage", "{who} isn't for the use \"{check.usage}\"")?
+  }
+}
+
+// DSA, and elliptic curves other than the usual three (P-384 and P-521 are
+// fine for a certificate, though this package can't check what they sign).
+private fn is_weak(key: PublicKey) -> Bool {
+  if key.kind != "" {
+    return false
+  }
+  let curve = key.algorithm.params
+  let usual = curve == known_oid("1.3.132.0.34") or curve == known_oid("1.3.132.0.35")
+  key.algorithm.oid == "1.2.840.10040.4.1" or key.algorithm.oid == EC and not usual
+}
+
+// What only the first certificate must satisfy.
+private fn check_leaf(c: Certificate, check: Check) -> ! {
+  if check.name != "" and not c.is_for(check.name) {
+    let names = c.names()
+    let list = if names.len() == 0 { "no name" } else if names.len() > 10 { "{names.len()} other names" } else { escaped_list(names) }
+    refuse("name", "the certificate isn't for \"{escaped(check.name)}\" but for {list}")?
+  }
+
+  // TLS signs or exchanges keys: a key that may do neither can't.
+  let tls = check.usage == "server" or check.usage == "client"
+  if tls and c.has_key_usage and c.key_usage & 0b10101 == 0 {
+    refuse("usage", "the certificate's key may be used for {c.key_usages().join(", ")} only")?
+  }
+}
+
+// Whether `issuer` may sign certificates at all.
+private fn check_may_sign(issuer: Certificate) -> ! {
+  let who = "\"{issuer.subject.text()}\""
+  if issuer.version != 3 or not issuer.has_basic_constraints or not issuer.ca {
+    refuse("not_authority", "{who} isn't an authority: it can't sign certificates")?
+  }
+  if issuer.has_key_usage and issuer.key_usage & (1 << 5) == 0 {
+    refuse("not_authority", "{who} is an authority whose key may not sign certificates")?
+  }
+}
+
+// Whether `issuer` can come after `chain`.
+private fn check_link(chain: List[Certificate], issuer: Certificate, check: Check, at: Int) -> ! {
+  let child = chain[chain.len() - 1]
+  check_common(issuer, check, at)?
+  check_may_sign(issuer)?
+
+  // Authorities below this one that count: not those that issued
+  // themselves a new certificate, nor the first certificate.
+  if issuer.path_len >= 0 {
+    var below = 0
+    for i in 1..chain.len() {
+      if not chain[i].is_self_issued() {
+        below += 1
+      }
+    }
+    if below > issuer.path_len {
+      refuse("path_length", "\"{issuer.subject.text()}\" allows {issuer.path_len} authorities below it, and there are {below}")?
+    }
+  }
+
+  check_signature(issuer.public_key, child.signature_algorithm, child.signed, child.signature)?
+
+  if issuer.has_name_constraints {
+    for i in 0..chain.len() {
+      if i == 0 or not chain[i].is_self_issued() {
+        check_names(chain[i], issuer)?
+      }
+    }
+  }
+}
+
+// ================================================================ name constraints
+
+// The most comparisons of a name with a constraint, for one `verify`.
+let MAX_COMPARISONS = 250000
+
+private fn comparisons_of(chain: List[Certificate], issuer: Certificate) -> Int {
+  var names = 0
+  for c in chain {
+    names += c.dns_names.len() + c.ips.len() + c.emails.len() + c.uris.len() + c.directory_names.len() + c.subject.attributes.len()
+  }
+  names * (issuer.permitted.len() + issuer.excluded.len())
+}
+
+private fn read_name_constraints(cert: Certificate, e: Extension) -> Certificate! {
+  var c = cert
+  c.has_name_constraints = true
+  let lists = items_of(der(e.value)?, 0x30, "the name constraints")
+  if lists.len() == 0 {
+    bad("empty name constraints")?
+  }
+  var last = 0x9F
+  for list in lists {
+    if list.tag != 0xA0 and list.tag != 0xA1 or list.tag <= last {
+      bad("name constraints hold something else than names")?
+    }
+    last = list.tag
+    if list.content.len() == 0 {
+      bad("an empty list of name constraints")?
+    }
+    for item in der_items(list.content) {
+      // A minimum or a maximum distance (RFC 5280: never used) would change
+      // the meaning: refused.
+      let parts = items_of(item, 0x30, "a name constraint")
+      if parts.len() != 1 {
+        bad("a name constraint isn't one name")?
+      }
+      let g = read_general_name(parts[0], true)
+      if list.tag == 0xA0 {
+        c.permitted.push(g)
+      } else {
+        c.excluded.push(g)
+      }
+    }
+  }
+  c
+}
+
+// Fails when a name of `c` is outside what the authority `issuer` may sign.
+private fn check_names(c: Certificate, issuer: Certificate) -> ! {
+  var names: List[GeneralName] = []
+  for d in c.dns_names {
+    names.push(GeneralName(kind: "dns", text: d))
+  }
+  for ip in c.ips {
+    names.push(GeneralName(kind: "ip", data: ip))
+  }
+  for m in c.emails {
+    names.push(GeneralName(kind: "email", text: m))
+  }
+  for u in c.uris {
+    names.push(GeneralName(kind: "uri", text: u))
+  }
+  for n in c.directory_names {
+    names.push(GeneralName(kind: "directory", name: n))
+  }
+  if c.has_other_names {
+    names.push(GeneralName(kind: "other"))
+  }
+  if not c.subject.is_empty() {
+    names.push(GeneralName(kind: "directory", name: c.subject))
+    for a in c.subject.attributes {
+      // RFC 5280, 4.2.1.10: an email address in the subject counts too.
+      if a.oid == "1.2.840.113549.1.9.1" {
+        names.push(GeneralName(kind: "email", text: a.value))
+      }
+    }
+  }
+
+  for n in names {
+    let shown = if n.kind == "ip" { ip_text(n.data) } else if n.kind == "directory" { n.name.text() } else { n.text }
+    for x in issuer.excluded {
+      if x.kind == n.kind and in_subtree(n, x, true) {
+        refuse("name_constraint", "\"{issuer.subject.text()}\" may not sign for \"{escaped(shown)}\"")?
+      }
+    }
+
+    // With permitted names of its kind, a name must be in one of them.
+    var limited = false
+    var found = false
+    for x in issuer.permitted {
+      if x.kind == n.kind {
+        limited = true
+        found = found or in_subtree(n, x, false)
+      }
+    }
+    if limited and not found {
+      refuse("name_constraint", "\"{issuer.subject.text()}\" may only sign for other names than \"{escaped(shown)}\"")?
+    }
+  }
+}
+
+/*
+  Whether a name is within a constraint of the same kind. When that can't be
+  told (a kind of name this package doesn't compare, a URI without a host),
+  the answer is the one that refuses the certificate: `excluded` itself.
+*/
+private fn in_subtree(n: GeneralName, x: GeneralName, excluded: Bool) -> Bool {
+  match n.kind {
+    "dns" -> dns_within(lower_ascii(n.text), lower_ascii(x.text), excluded)
+    "ip" -> ip_within(n.data, x.data)
+    "directory" -> starts_name(n.name, x.name)
+    "email" -> {
+      let parts = n.text.split("@")
+      if parts.len() != 2 {
+        return excluded
+      }
+      if x.text.contains("@") {
+        let wanted = x.text.split("@")
+        return wanted.len() == 2 and wanted[0] == parts[0] and lower_ascii(wanted[1]) == lower_ascii(parts[1])
+      }
+      host_within(parts[1], x.text)
+    }
+    "uri" -> {
+      let host = uri_host(n.text)
+      if not is_host(host, false) {
+        return excluded
+      }
+      host_within(host, x.text)
+    }
+    _ -> excluded
+  }
+}
+
+// "example.com" covers itself and everything under it; ".example.com" only
+// what's under it.
+private fn dns_within(name: String, constraint: String, excluded: Bool) -> Bool {
+  if constraint == "" {
+    return true
+  }
+  let base = if constraint.starts_with(".") { constraint.slice(1, constraint.len()) } else { constraint }
+  if name.starts_with("*.") {
+    // A star can become any label: excluded when one of the names it stands
+    // for is, permitted when all of them are.
+    let parent = name.slice(2, name.len())
+    if parent == base or parent.ends_with(".{base}") {
+      return true
+    }
+    return excluded and base.ends_with(".{parent}") and not base.slice(0, base.len() - parent.len() - 1).contains(".")
+  }
+  name == constraint or name.ends_with(".{base}")
+}
+
+// For emails and URIs "example.com" is that host only, ".example.com" the
+// ones under it.
+private fn host_within(host: String, constraint: String) -> Bool {
+  let h = lower_ascii(host)
+  let c = lower_ascii(constraint)
+  if c.starts_with(".") { h.ends_with(c) and h.len() > c.len() } else { c == "" or h == c }
+}
+
+private fn ip_within(ip: Bytes, constraint: Bytes) -> Bool {
+  let n = ip.len()
+  if constraint.len() != 2 * n {
+    return false
+  }
+  for i in 0..n {
+    let mask = constraint.byte(n + i)
+    if ip.byte(i) & mask != constraint.byte(i) & mask {
+      return false
+    }
+  }
+  true
+}
+
+// "shop.example" in "https://user@shop.example:8443/orders"; "" without one.
+private fn uri_host(uri: String) -> String {
+  let start = uri.find("://") ?? -1
+  if start < 0 {
+    return ""
+  }
+  var rest = uri.slice(start + 3, uri.len())
+  for c in ["/", "?", "#"] {
+    rest = rest.split(c)[0]
+  }
+  let parts = rest.split("@")
+  parts[parts.len() - 1].split(":")[0]
+}
+
+// ================================================================ private keys
+
+/*
+  A private key: "rsa", "p256" or "ed25519". `der` is PKCS#8, not encrypted:
+  keep it secret (logs and json.encode hide it).
+*/
+type PrivateKey {
+  kind: String
+
+  #[Sensitive]
+  der: Bytes
+
+  // "-----BEGIN PRIVATE KEY-----": what every program reads, and what
+  // tls.listen and std/crypto's functions take. Keep it secret.
+  fn pem(self) -> String {
+    pem("PRIVATE KEY", self.der)
+  }
+
+  /*
+    The older form of each kind, for programs that ask for it: "RSA PRIVATE
+    KEY" (PKCS#1) or "EC PRIVATE KEY" (SEC1). Ed25519 has none: Invalid.
+  */
+  fn old_pem(self) -> String! {
+    let inner = inner_key(self.der)
+    match self.kind {
+      "rsa" -> pem("RSA PRIVATE KEY", inner)
+      "p256" -> {
+        // SEC1 wants the curve written inside, and OpenSSL the public key.
+        let point = self.public_key().key
+        let curve = write_der(0xA0, known_oid(P256))
+        let all = [write_int(1), write_der(0x04, sec1_number(inner)?), curve, write_der(0xA1, write_bits(point))]
+        pem("EC PRIVATE KEY", write_seq(all))
+      }
+      _ -> Invalid("x509: an Ed25519 key has no older form than PKCS#8", {"reason": "algorithm"})
+    }
+  }
+
+  fn public_key(self) -> PublicKey! {
+    match self.kind {
+      "rsa" -> public_key(crypto.rsa_public_key(self.pem())?)
+      "p256" -> public_key_pem(crypto.p256_public_key(self.pem())?)
+      _ -> public_key(write_seq([write_seq([known_oid(ED25519)]), write_bits(crypto.ed25519_public_key(seed_of(self.der)?))]))
+    }
+  }
+
+  // The signature of `data`, as `PublicKey.verify` checks it: RSA PKCS#1
+  // v1.5 or ECDSA in DER with SHA-256, or Ed25519.
+  fn sign(self, data: Bytes) -> Bytes! {
+    match self.kind {
+      "rsa" -> crypto.rsa_sign(self.pem(), data)
+      "p256" -> crypto.p256_sign_der(self.pem(), data)
+      _ -> crypto.ed25519_sign(seed_of(self.der)?, data)
+    }
+  }
+}
+
+// The algorithm written in what this key signs.
+private fn signing_algorithm(key: PrivateKey) -> Bytes {
+  match key.kind {
+    "rsa" -> write_seq([known_oid(RSA_SHA256), write_der(0x05, "".to_bytes())])
+    "p256" -> write_seq([known_oid(ECDSA_SHA256)])
+    _ -> write_seq([known_oid(ED25519)])
+  }
+}
+
+// A new P-256 key, from the system's secure random generator.
+fn generate_p256() -> PrivateKey! {
+  private_key_pem(crypto.p256_generate())
+}
+
+// A new Ed25519 key. Browsers don't take Ed25519 certificates: P-256 is the
+// one for servers on the web.
+fn generate_ed25519() -> PrivateKey! {
+  ed25519_key(crypto.random_bytes(32))
+}
+
+// The Ed25519 key of a 32-byte seed (std/crypto's secret key).
+fn ed25519_key(seed: Bytes) -> PrivateKey! {
+  if seed.len() != 32 {
+    bad("an Ed25519 seed is 32 bytes")?
+  }
+  PrivateKey("ed25519", pkcs8(write_seq([known_oid(ED25519)]), write_der(0x04, seed)))
+}
+
+/*
+  A private key from PEM: PKCS#8 ("PRIVATE KEY"), PKCS#1 ("RSA PRIVATE KEY")
+  or SEC1 ("EC PRIVATE KEY"); other blocks, like certificates, are skipped.
+  Invalid when it isn't a sound RSA, P-256 or Ed25519 key, or is encrypted.
+*/
+fn private_key_pem(text: String) -> PrivateKey! {
+  for b in pem_blocks(text) {
+    match b.label {
+      "PRIVATE KEY" -> {
+        return private_key(b.der)
+      }
+      "RSA PRIVATE KEY" -> {
+        return private_key(pkcs8(rsa_algorithm(), b.der))
+      }
+      "EC PRIVATE KEY" -> {
+        return private_key(sec1_to_pkcs8(b.der)?)
+      }
+      "ENCRYPTED PRIVATE KEY" -> bad("the private key is encrypted: decrypt it first (openssl pkcs8)")?
+      _ -> {}
+    }
+  }
+  Invalid("x509: there's no private key in the text", {"reason": "malformed"})
+}
+
+// A private key from its PKCS#8 DER.
+fn private_key(data: Bytes) -> PrivateKey! {
+  let items = items_of(der(data)?, 0x30, "a private key")
+  if items.len() < 3 or der_small_int(items[0], "a private key's version")? > 1 or items[2].tag != 0x04 {
+    bad("a private key isn't PKCS#8")?
+  }
+  let algorithm = read_algorithm(items[1])
+
+  var key = PrivateKey("", data)
+  if algorithm.oid == RSA {
+    key.kind = "rsa"
+  } else if algorithm.oid == EC and algorithm.params == known_oid(P256) {
+    // Rewritten without the public key it may hold, which is then compared
+    // with the one the private key gives.
+    key = PrivateKey("p256", p256_pkcs8(sec1_number(items[2].content)?))
+    let point = sec1_point(items[2].content)
+    if point.len() > 0 and point != key.public_key().key {
+      bad("the public key in a private key isn't its own")?
+    }
+  } else if algorithm.oid == ED25519 {
+    key = ed25519_key(seed_of(data)?)
+  } else {
+    let what = if algorithm.oid == EC { "another curve than P-256" } else { algorithm.name() }
+    return Invalid("x509: private keys of the kind {what} can't be used: RSA, P-256 and Ed25519 can", {"reason": "algorithm"})
+  }
+
+  check_pair(key, key.public_key()?)?
+  key
+}
+
+// Proof that a key is sound: it signs what its public key checks.
+private fn check_pair(key: PrivateKey, public: PublicKey) -> ! {
+  let sample = "x509".to_bytes()
+  if not public.verify(sample, key.sign(sample)?) {
+    bad("the parts of a private key don't match")?
+  }
+}
+
+private fn pkcs8(algorithm: Bytes, key: Bytes) -> Bytes {
+  write_seq([write_int(0), algorithm, write_der(0x04, key)])
+}
+
+private fn p256_pkcs8(d: Bytes) -> Bytes {
+  pkcs8(write_seq([known_oid(EC), known_oid(P256)]), write_seq([write_int(1), write_der(0x04, d)]))
+}
+
+// The key inside PKCS#8, in its own older form.
+private fn inner_key(data: Bytes) -> Bytes! {
+  items_of(der(data)?, 0x30, "a private key")[2].content
+}
+
+private fn seed_of(data: Bytes) -> Bytes! {
+  let d = der(inner_key(data)?)
+  if d.tag != 0x04 or d.content.len() != 32 {
+    bad("an Ed25519 private key isn't 32 bytes")?
+  }
+  d.content
+}
+
+private fn sec1_items(data: Bytes) -> List[Der]! {
+  let items = items_of(der(data)?, 0x30, "an EC private key")
+  if items.len() < 2 or der_small_int(items[0], "an EC private key's version")? != 1 or items[1].tag != 0x04 {
+    bad("an EC private key is malformed")?
+  }
+  items
+}
+
+// The private number in an EC key: 32 bytes for P-256.
+private fn sec1_number(data: Bytes) -> Bytes! {
+  let d = sec1_items(data)[1].content
+  if d.len() != 32 {
+    bad("a P-256 private key isn't 32 bytes")?
+  }
+  d
+}
+
+// The public point an EC key may hold; empty when it doesn't.
+private fn sec1_point(data: Bytes) -> Bytes! {
+  for d in sec1_items(data) {
+    if d.tag == 0xA1 {
+      return whole_bits(der(d.content)?, "the public key in a private key")
+    }
+  }
+  "".to_bytes()
+}
+
+// SEC1 as PKCS#8: the curve moves from inside the key to its algorithm.
+private fn sec1_to_pkcs8(data: Bytes) -> Bytes! {
+  for d in sec1_items(data) {
+    if d.tag == 0xA0 {
+      return pkcs8(write_seq([known_oid(EC), d.content]), data)
+    }
+  }
+  Invalid("x509: an EC private key doesn't say its curve", {"reason": "malformed"})
+}
+
+// ================================================================ making certificates
+
+/*
+  What a certificate to make says. Start from `ca_template`,
+  `server_template` or `client_template` and change what you need.
+*/
+type Template {
+  subject: Name = Name()
+
+  // Who it's for: host names ("*.shop.example" too), IP addresses, emails
+  // and URIs, told apart by how they're written.
+  names: List[String] = []
+
+  // Valid from `not_before` (seconds since 1970; 0: five minutes ago, for
+  // clocks that are behind) for `days` days, or until `not_after` when set.
+  not_before: Int = 0
+  days: Int = 90
+  not_after: Int = 0
+
+  // An authority, that may sign certificates; at most `path_len`
+  // authorities below it (-1: any number).
+  ca: Bool = false
+  path_len: Int = -1
+
+  // An authority limited to these names, in the forms of `names`, with
+  // "10.0.0.0/8" for addresses and "shop.example" for everything under it.
+  permitted: List[String] = []
+  excluded: List[String] = []
+
+  // Names from KEY_USAGES and USAGES (or object identifiers).
+  key_usages: List[String] = []
+  usages: List[String] = []
+
+  // Empty: 16 random bytes, as authorities should.
+  serial: Bytes = "".to_bytes()
+
+  crl_urls: List[String] = []
+  ocsp_urls: List[String] = []
+  issuer_urls: List[String] = []
+
+  // Any other extension, its value already in DER (write_der).
+  extensions: List[Extension] = []
+}
+
+// A certificate authority named `common_name`.
+fn ca_template(common_name: String, days: Int) -> Template! {
+  Template(subject: name([["CN", common_name]])?, days: days, ca: true, key_usages: ["keyCertSign", "cRLSign"])
+}
+
+// A server reached by these host names and addresses.
+fn server_template(names: List[String], days: Int) -> Template! {
+  // The first host as the common name too, for old programs that show it.
+  let first = if names.len() > 0 and names[0].len() <= 64 { name([["CN", names[0]]])? } else { Name() }
+  Template(subject: first, names: names, days: days, key_usages: ["digitalSignature"], usages: ["server"])
+}
+
+// A client (mutual TLS) named `common_name`: what the server's
+// `peer_subject()` shows.
+fn client_template(common_name: String, days: Int) -> Template! {
+  Template(subject: name([["CN", common_name]])?, days: days, key_usages: ["digitalSignature"], usages: ["client"])
+}
+
+// A certificate signed by its own key: a root authority, or a test server.
+fn self_signed(t: Template, key: PrivateKey) -> Certificate! {
+  let public = key.public_key()
+  make(t, public, t.subject, key_id(public), key)
+}
+
+/*
+  A certificate for `key`, signed by an authority. Invalid when `ca` isn't
+  one, `ca_key` isn't its key, or the certificate would outlive it.
+*/
+fn issue(t: Template, key: PublicKey, ca: Certificate, ca_key: PrivateKey) -> Certificate! {
+  if not ca.ca or ca.has_key_usage and not has(ca.key_usages(), "keyCertSign") {
+    bad("\"{ca.subject.text()}\" isn't an authority: it can't sign certificates")?
+  }
+  if not ca_key.public_key().same(ca.public_key) {
+    bad("the private key isn't the one of \"{ca.subject.text()}\"")?
+  }
+  let id = if ca.subject_key_id.len() > 0 { ca.subject_key_id } else { key_id(ca.public_key) }
+  let cert = make(t, key, ca.subject, id, ca_key)
+  if cert.not_after > ca.not_after {
+    bad("the certificate would outlive its authority, valid to {time_text(ca.not_after)}")?
+  }
+  cert
+}
+
+// A key's identifier: the first 20 bytes of its SHA-256 (RFC 7093).
+private fn key_id(key: PublicKey) -> Bytes {
+  crypto.sha256(key.key).slice(0, 20)
+}
+
+private fn make(t: Template, key: PublicKey, issuer: Name, issuer_id: Bytes, signer: PrivateKey) -> Certificate! {
+  let from = if t.not_before == 0 { time.now().unix() - 300 } else { t.not_before }
+  let to = if t.not_after == 0 { from + t.days * 86400 } else { t.not_after }
+  if to < from {
+    bad("the certificate would end before it starts")?
+  }
+  if t.subject.is_empty() and t.names.len() == 0 {
+    bad("a certificate needs a subject or a name")?
+  }
+  if issuer.is_empty() {
+    bad("a certificate needs an issuer: give the template a subject")?
+  }
+
+  // The top bit clear and the next one set: positive, always 16 bytes.
+  var serial = t.serial
+  if serial.len() == 0 {
+    let r = crypto.random_bytes(16)
+    serial = byte_list([r.byte(0) & 0x7F | 0x40]) + r.slice(1, 16)
+  }
+
+  let subject = if t.subject.is_empty() { write_seq([]) } else { t.subject.raw }
+  let extensions = template_extensions(t, key, issuer_id)
+  let algorithm = signing_algorithm(signer)
+  let content = write_seq([
+    write_der(0xA0, write_int(2)),
+    write_integer(serial),
+    algorithm,
+    issuer.raw,
+    write_seq([write_time(from), write_time(to)]),
+    subject,
+    key.der,
+    write_der(0xA3, write_seq(extensions))
+  ])
+
+  // Read back: what this package makes, it accepts.
+  parse(write_seq([content, algorithm, write_bits(signer.sign(content)?)]))
+}
+
+private fn write_extension(oid: String, critical: Bool, value: Bytes) -> Bytes! {
+  let flag = if critical { byte_list([1, 1, 255]) } else { "".to_bytes() }
+  write_seq([write_oid(oid)?, flag, write_der(0x04, value)])
+}
+
+private fn template_extensions(t: Template, key: PublicKey, issuer_id: Bytes) -> List[Bytes]! {
+  var out: List[Bytes] = []
+  if t.ca {
+    let limit = if t.path_len >= 0 { write_int(t.path_len) } else { "".to_bytes() }
+    out.push(write_extension(EXT_BASIC_CONSTRAINTS, true, write_seq([byte_list([1, 1, 255]), limit]))?)
+  } else {
+    out.push(write_extension(EXT_BASIC_CONSTRAINTS, true, write_seq([]))?)
+  }
+  if t.key_usages.len() > 0 {
+    out.push(write_extension(EXT_KEY_USAGE, true, write_key_usage(t.key_usages)?)?)
+  }
+  if t.usages.len() > 0 {
+    var oids: List[Bytes] = []
+    for u in t.usages {
+      oids.push(write_oid(USAGES[u] ?? u)?)
+    }
+    out.push(write_extension(EXT_USAGES, false, write_seq(oids))?)
+  }
+  if t.names.len() > 0 {
+    // RFC 5280: critical when there's no subject to look at instead.
+    out.push(write_extension(EXT_SUBJECT_ALT_NAME, t.subject.is_empty(), write_alt_names(t.names)?)?)
+  }
+
+  out.push(write_extension(EXT_SUBJECT_KEY_ID, false, write_der(0x04, key_id(key)))?)
+  out.push(write_extension(EXT_AUTHORITY_KEY_ID, false, write_seq([write_der(0x80, issuer_id)]))?)
+  if t.permitted.len() + t.excluded.len() > 0 {
+    if not t.ca {
+      bad("only an authority can be limited to names")?
+    }
+    let permitted = write_subtrees(0xA0, t.permitted)
+    let excluded = write_subtrees(0xA1, t.excluded)
+    out.push(write_extension(EXT_NAME_CONSTRAINTS, true, write_seq([permitted, excluded]))?)
+  }
+
+  if t.crl_urls.len() > 0 {
+    var points: List[Bytes] = []
+    for u in t.crl_urls {
+      points.push(write_seq([write_der(0xA0, write_der(0xA0, write_der(0x86, u.to_bytes())))]))
+    }
+    out.push(write_extension(EXT_CRL_POINTS, false, write_seq(points))?)
+  }
+  if t.ocsp_urls.len() + t.issuer_urls.len() > 0 {
+    var places: List[Bytes] = []
+    for u in t.ocsp_urls {
+      places.push(write_seq([known_oid("1.3.6.1.5.5.7.48.1"), write_der(0x86, u.to_bytes())]))
+    }
+    for u in t.issuer_urls {
+      places.push(write_seq([known_oid("1.3.6.1.5.5.7.48.2"), write_der(0x86, u.to_bytes())]))
+    }
+    out.push(write_extension(EXT_AUTHORITY_INFO, false, write_seq(places))?)
+  }
+  for e in t.extensions {
+    out.push(write_extension(e.oid, e.critical, e.value)?)
+  }
+  out
+}
+
+private fn write_key_usage(names: List[String]) -> Bytes! {
+  var bits = 0
+  for n in names {
+    var found = false
+    for i in 0..KEY_USAGES.len() {
+      if KEY_USAGES[i] == n {
+        bits |= 0x8000 >> i
+        found = true
+      }
+    }
+    if not found {
+      bad("\"{n}\" isn't a key usage ({KEY_USAGES.join(", ")})")?
+    }
+  }
+
+  // DER: without the zeros at the end.
+  var unused = 0
+  while bits & (1 << unused) == 0 {
+    unused += 1
+  }
+  if unused >= 8 {
+    return write_der(0x03, byte_list([unused - 8, bits >> 8]))
+  }
+  write_der(0x03, byte_list([unused, bits >> 8, bits & 255]))
+}
+
+private fn write_alt_names(names: List[String]) -> Bytes! {
+  var out: List[Bytes] = []
+  for n in names {
+    out.push(write_general_name(n)?)
+  }
+  write_seq(out)
+}
+
+// A name of the kind it looks like; `read_general_name` checks it.
+private fn write_general_name(text: String) -> Bytes! {
+  let ip = parse_ip(text) ?? "".to_bytes()
+  var out = write_der(0x82, text.to_bytes())
+  if ip.len() > 0 {
+    out = write_der(0x87, ip)
+  } else if text.contains("://") {
+    out = write_der(0x86, text.to_bytes())
+  } else if text.contains("@") {
+    out = write_der(0x81, text.to_bytes())
+  }
+  read_general_name(der(out)?, false)
+  out
+}
+
+private fn write_subtrees(tag: Int, names: List[String]) -> Bytes! {
+  if names.len() == 0 {
+    return "".to_bytes()
+  }
+  var out: List[Bytes] = []
+  for n in names {
+    var item = write_der(if n.contains("@") { 0x81 } else { 0x82 }, n.to_bytes())
+    if n.contains("/") {
+      let parts = n.split("/")
+      let ip = parse_ip(parts[0]) ?? "".to_bytes()
+      let ones = parts[1].to_int() ?? -1
+      if ip.len() == 0 or ones < 0 or ones > ip.len() * 8 {
+        bad("\"{n}\" isn't a range of addresses, like 10.0.0.0/8")?
+      }
+      var mask: List[Int] = []
+      for i in 0..ip.len() {
+        let left = ones - i * 8
+        mask.push(if left >= 8 { 255 } else if left <= 0 { 0 } else { (0xFF00 >> left) & 255 })
+      }
+      item = write_der(0x87, ip + byte_list(mask))
+    }
+    read_general_name(der(item)?, true)
+    out.push(write_seq([item]))
+  }
+  write_der(tag, joined(out))
+}
+
+// ================================================================ signing requests
+
+/*
+  A certificate signing request (PKCS#10): a public key and what its owner
+  asks for, signed with the private key. An authority reads it, decides what
+  to grant, and issues.
+*/
+type Request {
+  der: Bytes
+  subject: Name
+  public_key: PublicKey
+
+  // The names and extensions asked for, read as a certificate's.
+  dns_names: List[String]
+  ips: List[Bytes]
+  emails: List[String]
+  uris: List[String]
+  extensions: List[Extension]
+
+  fn pem(self) -> String {
+    pem("CERTIFICATE REQUEST", self.der)
+  }
+
+  // The names asked for, as text.
+  fn names(self) -> List[String] {
+    Certificate(dns_names: self.dns_names, ips: self.ips, emails: self.emails, uris: self.uris).names()
+  }
+
+  /*
+    A template for a server's certificate with the subject and names asked
+    for. Check them first: whoever holds the key can ask for any name.
+    Nothing else that was asked (to be an authority, say) is taken over.
+  */
+  fn server_template(self, days: Int) -> Template {
+    Template(subject: self.subject, names: self.names(), days: days, key_usages: ["digitalSignature"], usages: ["server"])
+  }
+}
+
+// A request for a certificate with this template's subject, names, key
+// usages and uses.
+fn request(t: Template, key: PrivateKey) -> Request! {
+  var extensions: List[Bytes] = []
+  if t.names.len() > 0 {
+    extensions.push(write_extension(EXT_SUBJECT_ALT_NAME, false, write_alt_names(t.names)?)?)
+  }
+  if t.key_usages.len() > 0 {
+    extensions.push(write_extension(EXT_KEY_USAGE, true, write_key_usage(t.key_usages)?)?)
+  }
+  var attributes = "".to_bytes()
+  if extensions.len() > 0 {
+    attributes = write_seq([known_oid(EXTENSION_REQUEST), write_der(0x31, write_seq(extensions))])
+  }
+
+  let subject = if t.subject.is_empty() { write_seq([]) } else { t.subject.raw }
+  let content = write_seq([write_int(0), subject, key.public_key().der, write_der(0xA0, attributes)])
+  parse_request(write_seq([content, signing_algorithm(key), write_bits(key.sign(content)?)]))
+}
+
+let EXTENSION_REQUEST = "1.2.840.113549.1.9.14"
+
+/*
+  Reads a request from its DER and checks its signature: whoever made it has
+  the private key. Invalid when malformed, Unauthorized when the signature
+  isn't right or can't be checked.
+*/
+fn parse_request(data: Bytes) -> Request! {
+  if data.len() > MAX_DER {
+    bad("the request is larger than {MAX_DER} bytes")?
+  }
+  let outer = items_of(der(data)?, 0x30, "a request")
+  if outer.len() != 3 {
+    bad("a request isn't its content, an algorithm and a signature")?
+  }
+  let items = items_of(outer[0], 0x30, "a request's content")
+  if items.len() < 3 or items.len() > 4 or der_small_int(items[0], "a request's version")? != 0 {
+    bad("a request's content isn't a version, a subject and a key")?
+  }
+
+  let subject = read_name(items[1])
+  let key = read_public_key(items[2])
+  check_signature(key, read_algorithm(outer[1])?, outer[0].raw, whole_bits(outer[2], "the signature")?)?
+
+  var asked = Certificate()
+  if items.len() == 4 {
+    if items[3].tag != 0xA0 {
+      bad("unexpected data after a request's key")?
+    }
+    var seen = false
+    for a in der_items(items[3].content) {
+      let parts = items_of(a, 0x30, "a request's attribute")
+      if parts.len() != 2 {
+        bad("a request's attribute isn't a type and its values")?
+      }
+      if der_oid(parts[0])? == EXTENSION_REQUEST {
+        let values = items_of(parts[1], 0x31, "a request's extensions")
+        if values.len() != 1 or seen {
+          bad("a request asks for extensions twice")?
+        }
+        seen = true
+        asked = read_extensions(asked, values[0])
+      }
+    }
+  }
+  Request(data, subject, key, asked.dns_names, asked.ips, asked.emails, asked.uris, asked.extensions)
+}
+
+// The first request in PEM text.
+fn parse_request_pem(text: String) -> Request! {
+  for b in pem_blocks(text) {
+    if b.label == "CERTIFICATE REQUEST" or b.label == "NEW CERTIFICATE REQUEST" {
+      return parse_request(b.der)
+    }
+  }
+  Invalid("x509: there's no certificate request in the text", {"reason": "malformed"})
+}
+
+// ================================================================ small helpers
+
+// A date and time in UTC, any year from 1 to 9999: time.Time ends in 2262,
+// and certificates can say 9999.
+type Civil {
+  year: Int
+  month: Int
+  day: Int
+  hour: Int
+  minute: Int
+  second: Int
+}
+
+private fn civil(secs: Int) -> Civil {
+  let rest = (secs % 86400 + 86400) % 86400
+  let days = (secs - rest) / 86400
+
+  // Days to a date (Howard Hinnant's civil_from_days), from March of year 0.
+  let z = days + 719468
+  let era = z / 146097
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let month = if mp < 10 { mp + 3 } else { mp - 9 }
+  let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+  Civil(year, month, doy - (153 * mp + 2) / 5 + 1, rest / 3600, rest / 60 % 60, rest % 60)
+}
+
+// Seconds since 1970 as "2026-12-17 14:30:00 UTC".
+fn time_text(secs: Int) -> String {
+  let c = civil(secs)
+  "{pad2(c.year / 100)}{pad2(c.year % 100)}-{pad2(c.month)}-{pad2(c.day)} {pad2(c.hour)}:{pad2(c.minute)}:{pad2(c.second)} UTC"
+}
+
+private fn pad2(n: Int) -> String {
+  if n < 10 { "0{n}" } else { "{n}" }
+}
+
+private fn byte_list(list: List[Int]) -> Bytes {
+  Bytes.from_list(list) ?? "".to_bytes()
+}
+
+private fn zeros(n: Int) -> Bytes {
+  byte_list(List.filled(n, 0))
+}
+
+private fn hex2(b: Int) -> String {
+  byte_list([b]).hex()
+}
+
+private fn without_zeros(b: Bytes) -> Bytes {
+  var i = 0
+  while i < b.len() and b.byte(i) == 0 {
+    i += 1
+  }
+  b.slice(i, b.len())
+}
+
+// Up to 8 bytes as a number.
+private fn bits_of(b: Bytes) -> Int {
+  var n = 0
+  for i in 0..b.len() {
+    n = (n << 8) | b.byte(i)
+  }
+  n
+}
+
+private fn big_endian(n: Int) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..8 {
+    out.push((n >> (56 - 8 * i)) & 255)
+  }
+  byte_list(out)
+}
+
+// Bytes joined two by two, so each byte is copied a few times at most.
+private fn joined(parts: List[Bytes]) -> Bytes {
+  var list = parts
+  while list.len() > 1 {
+    var next: List[Bytes] = []
+    var i = 0
+    while i + 1 < list.len() {
+      next.push(list[i] + list[i + 1])
+      i += 2
+    }
+    if i < list.len() {
+      next.push(list[i])
+    }
+    list = next
+  }
+  if list.len() == 0 { "".to_bytes() } else { list[0] }
+}
+
+private fn has(list: List[String], s: String) -> Bool {
+  for x in list {
+    if x == s {
+      return true
+    }
+  }
+  false
+}
+
+private fn key_of(names: Map[String, String], value: String) -> String? {
+  for k in names.keys() {
+    if (names[k] ?? "") == value {
+      return k
+    }
+  }
+  none
+}
+
+// Host names compare without case, in ASCII only: `lower()` also changes
+// letters like the Kelvin sign, which would make two names equal.
+private fn lower_ascii(s: String) -> String {
+  let b = s.to_bytes()
+  var out: List[Int] = []
+  for i in 0..b.len() {
+    let c = b.byte(i)
+    out.push(if c >= 65 and c <= 90 { c + 32 } else { c })
+  }
+  byte_list(out).to_string() ?? s
+}

@@ -1,0 +1,52 @@
+/*
+  montreal.bx: every example of the README. It writes its files (ca.pem,
+  server.pem, server.key, client.pem, client.key, request.pem) in the
+  folder given, which must exist:
+
+    binx run montreal.bx /tmp/certificates
+*/
+
+import fs
+import os
+import x509
+
+fn main() -> ! {
+  let args = os.args()
+  let folder = if args.len() > 0 { args[0] } else { "." }
+
+  // An authority of your own.
+  let ca_key = x509.generate_p256()
+  var t = x509.ca_template("Montreal Test CA", 3650)
+  t.permitted = ["shop.example", "10.0.0.0/8"]
+  let ca = x509.self_signed(t, ca_key)
+  fs.write("{folder}/ca.pem", ca.pem())
+
+  // A server's certificate.
+  let key = x509.generate_p256()
+  let server = x509.issue(x509.server_template(["shop.example", "*.shop.example", "10.0.0.7"], 90)?, key.public_key()?, ca, ca_key)
+  fs.write("{folder}/server.pem", server.pem())
+  fs.write("{folder}/server.key", key.pem())
+  print(server.text())
+
+  // A client's, with an Ed25519 key.
+  let mine = x509.generate_ed25519()
+  let client = x509.issue(x509.client_template("payments", 30)?, mine.public_key()?, ca, ca_key)
+  fs.write("{folder}/client.pem", client.pem())
+  fs.write("{folder}/client.key", mine.pem())
+
+  // A signing request, and the authority's answer.
+  let request = x509.request(x509.server_template(["api.shop.example"], 90)?, key)
+  fs.write("{folder}/request.pem", request.pem())
+  let asked = x509.parse_request_pem(request.pem())
+  print(asked.names().join(" "))
+  let answer = x509.issue(asked.server_template(90), asked.public_key, ca, ca_key)
+  print(answer.names().join(" "))
+
+  // Checking one.
+  let chain = x509.verify(server, x509.Check(roots: [ca], name: "www.shop.example"))
+  print("{chain.len()} certificates, signed by {chain[1].subject.common_name()}")
+  x509.verify(server, x509.Check(roots: [ca], name: "bank.example")) catch e {
+    print("{e.fields["reason"] ?? ""}: {e.message}")
+    return
+  }
+}

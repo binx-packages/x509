@@ -1,0 +1,60 @@
+/*
+  x509_bench.bx: benchmarks (binx bench). The same work as Go's
+  crypto/x509 in bench/go, on the same files (testdata/openssl). README.md
+  has the numbers.
+*/
+
+import fs
+import x509
+
+let AT = 1800000000
+
+private fn file(name: String) -> x509.Certificate {
+  x509.parse_pem(fs.read("testdata/openssl/{name}.pem") catch "") catch x509.Certificate()
+}
+
+// Reading a certificate, 1000 times.
+fn bench_parse_1000() -> Int {
+  let der = file("server_rsa").der
+  var sum = 0
+  for _ in 0..1000 {
+    sum += (x509.parse(der) catch x509.Certificate()).dns_names.len()
+  }
+  sum
+}
+
+// Checking a chain of two, 100 times.
+private fn verify_100(kind: String) -> Int {
+  let check = x509.Check(roots: [file("ca_{kind}")], name: "www.shop.example", at: AT)
+  let cert = file("server_{kind}")
+  var sum = 0
+  for _ in 0..100 {
+    sum += (x509.verify(cert, check) catch[]).len()
+  }
+  sum
+}
+
+fn bench_verify_rsa_100() -> Int {
+  verify_100("rsa")
+}
+
+fn bench_verify_p256_100() -> Int {
+  verify_100("p256")
+}
+
+fn bench_verify_ed25519_100() -> Int {
+  verify_100("ed25519")
+}
+
+// Making a server's certificate, 100 times.
+fn bench_issue_p256_100() -> Int {
+  let key = x509.private_key_pem(fs.read("testdata/openssl/p256.pem") catch "") catch x509.PrivateKey("", "".to_bytes())
+  let public = key.public_key() catch x509.PublicKey()
+  let t = x509.server_template(["shop.example"], 9) catch x509.Template()
+  let ca = x509.self_signed(x509.ca_template("Montreal Test CA", 90) catch t, key) catch x509.Certificate()
+  var sum = 0
+  for _ in 0..100 {
+    sum += (x509.issue(t, public, ca, key) catch x509.Certificate()).version
+  }
+  sum
+}

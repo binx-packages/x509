@@ -1,0 +1,213 @@
+/*
+  suites_test.bx: the public test suites (see NOTICE and
+  tools/make_testdata.py): x509-limbo, NIST PKITS and Wycheproof.
+*/
+
+import base64
+import fs
+import x509
+
+private fn hex(text: String) -> Bytes {
+  var out: List[Int] = []
+  let digits = "0123456789abcdef"
+  for i in 0..text.len() / 2 {
+    let high = digits.find(text.slice(2 * i, 2 * i + 1)) ?? 0
+    out.push(high * 16 + (digits.find(text.slice(2 * i + 1, 2 * i + 2)) ?? 0))
+  }
+  Bytes.from_list(out) ?? "".to_bytes()
+}
+
+private fn unbase64(text: String) -> Bytes {
+  base64.decode(text) ?? "".to_bytes()
+}
+
+// ================================================================ x509-limbo
+
+// Where this package decides otherwise than the suite, and why.
+private fn differs(id: String) -> String {
+  let rules = {
+    // Stricter: a key that may only sign certificates can't serve TLS.
+    "pathlen::validation-ignores-pathlen-in-leaf": "usage",
+    "rfc5280::ca-as-leaf": "usage",
+
+    // Stricter: max_intermediates counts every authority, also one that
+    // issued itself a new certificate.
+    "pathlen::max-chain-depth-1-self-issued": "path_length",
+
+    // More lenient, as Go is: rules on how authorities should write
+    // certificates that change nothing in what they mean.
+    "rfc5280::aki::leaf-missing-aki": "",
+    "rfc5280::aki::intermediate-missing-aki": "",
+    "rfc5280::aki::cross-signed-root-missing-aki": "",
+    "rfc5280::nc::permitted-dns-match-noncritical": "",
+    "rfc5280::nc::invalid-dnsname-leading-period": "",
+    "rfc5280::nc::not-allowed-in-ee-noncritical": "",
+    "rfc5280::nc::not-allowed-in-ee-critical": "",
+    "rfc5280::pc::ica-noncritical-pc": "",
+    "rfc5280::san::noncritical-with-empty-subject": "",
+    "rfc5280::san::underscore-dns": "",
+    "rfc5280::ski::root-missing-ski": "",
+    "rfc5280::ski::intermediate-missing-ski": "",
+    "rfc5280::root-non-critical-basic-constraints": "",
+    "rfc5280::leaf-ku-keycertsign": "",
+    "webpki::aki::root-with-aki-missing-keyidentifier": "",
+    "webpki::aki::root-with-aki-authoritycertissuer": "",
+    "webpki::aki::root-with-aki-authoritycertserialnumber": "",
+    "webpki::aki::root-with-aki-all-fields": "",
+    "webpki::aki::root-with-aki-ski-mismatch": "",
+    "webpki::eku::ee-anyeku": "",
+    "webpki::eku::ee-critical-eku": "",
+    "webpki::eku::ee-without-eku": "",
+    "webpki::eku::root-has-eku": "",
+    "webpki::san::san-critical-with-nonempty-subject": "",
+    "webpki::forbidden-rsa-not-divisible-by-8-in-root": "",
+    "webpki::forbidden-rsa-key-not-divisible-by-8-in-leaf": "",
+    "webpki::ee-basicconstraints-ca": "",
+
+    // The common name is never looked at, so it can't disagree.
+    "webpki::cn::ipv4-hex-mismatch": "",
+    "webpki::cn::ipv4-leading-zeros-mismatch": "",
+    "webpki::cn::ipv6-uppercase-mismatch": "",
+    "webpki::cn::ipv6-uncompressed-mismatch": "",
+    "webpki::cn::ipv6-non-rfc5952-mismatch": "",
+    "webpki::cn::punycode-not-in-san": "",
+    "webpki::cn::utf8-vs-punycode-mismatch": "",
+    "webpki::cn::not-in-san": "",
+    "webpki::cn::case-mismatch": "",
+
+    // There's no list of public suffixes ("*.co.uk") here.
+    "webpki::san::public-suffix-multi-label-wildcard-san": ""
+  }
+  rules[id] ?? "-"
+}
+
+private fn certs(all: List[String], places: String) -> List[x509.Certificate]! {
+  var out: List[x509.Certificate] = []
+  for p in places.split(" ") {
+    if p != "" {
+      out.push(x509.parse(unbase64(all[p.to_int() ?? 0]))?)
+    }
+  }
+  out
+}
+
+// case ID|at|usage|name|depth|expected|leaf|roots|intermediates
+private fn check_case(all: List[String], p: List[String]) -> ! {
+  let depth = p[4].to_int() ?? -1
+  let check = x509.Check(
+    roots: certs(all, p[7])?,
+    intermediates: certs(all, p[8])?,
+    name: p[3],
+    usage: p[2],
+    at: p[1].to_int() ?? 0,
+    max_intermediates: if depth < 0 { 8 } else { depth }
+  )
+  x509.verify(certs(all, p[6])[0], check)?
+}
+
+fn test_limbo() -> ! {
+  var all: List[String] = []
+  var count = 0
+  for line in fs.read("testdata/limbo.txt").trim().split("\n") {
+    if line.starts_with("cert ") {
+      all.push(line.slice(5, line.len()))
+      continue
+    }
+
+    let p = line.split("|")
+    let id = p[0].slice(5, p[0].len())
+    var reason = ""
+    check_case(all, p) catch e {
+      reason = e.fields["reason"] ?? e.message
+    }
+    let exception = differs(id)
+    if exception == "-" {
+      assert_eq("{id} {reason == "" ? "ok" : "refused"}", "{id} {p[5]}")
+    } else {
+      assert_eq("{id} {reason}", "{id} {exception}")
+    }
+    count += 1
+  }
+  assert_eq(count, 316)
+}
+
+// ================================================================ NIST PKITS
+
+fn test_pkits() -> ! {
+  var authorities: List[x509.Certificate] = []
+  var roots: List[x509.Certificate] = []
+  var good = 0
+  var refused = 0
+  for line in fs.read("testdata/pkits.txt").trim().split("\n") {
+    let p = line.split(" ")
+    let data = unbase64(p[1])
+    if not p[0].ends_with("EE") {
+      let c = x509.parse(data) catch e {
+        // Its signature was damaged into something that isn't one.
+        assert_eq(p[0], "BadSignedCACert")
+        continue
+      }
+      if p[0] == "TrustAnchorRootCertificate" {
+        roots.push(c)
+      }
+      authorities.push(c)
+      continue
+    }
+
+    var why = ""
+    let check = x509.Check(roots: roots, intermediates: authorities, usage: "any", at: 1_600_000_000, max_signatures: 1000)
+    check_pkits(data, check) catch e {
+      why = e.message
+    }
+    assert_eq("{p[0]} {why == ""}", "{p[0]} {p[0].starts_with("Valid")}")
+    if why == "" {
+      good += 1
+    } else {
+      refused += 1
+    }
+  }
+  assert_eq("{good} good, {refused} refused", "39 good, 44 refused")
+}
+
+private fn check_pkits(data: Bytes, check: x509.Check) -> ! {
+  x509.verify(x509.parse(data)?, check)?
+}
+
+// ================================================================ Wycheproof
+
+// Every signature of a Wycheproof file: what's "valid" holds and what isn't
+// doesn't. What the suite leaves open ("acceptable") is Ed25519 keys with a
+// part of small order, which RFC 8032's check allows, and keys of small order
+// only, which this package refuses; and an RSA signature missing a NULL.
+private fn wycheproof(name: String, wanted: Int) -> ! {
+  var keys: List[x509.PublicKey] = []
+  var count = 0
+  for line in fs.read("testdata/wycheproof_{name}.txt").trim().split("\n") {
+    if line.starts_with("key ") {
+      // Keys refused outright leave nothing to check with.
+      let key = x509.public_key(hex(line.slice(4, line.len()))) catch e {
+        assert(e.message.contains("Ed25519 key"), e.message)
+        x509.PublicKey()
+      }
+      keys = [key]
+      continue
+    }
+    let p = line.split("|")
+    let holds = keys[0].verify(hex(p[2]), hex(p[3]))
+    assert_eq("{name} {p[0]} {p[4]}: {holds}", "{name} {p[0]} {p[4]}: {p[1] == "valid" or p[4].starts_with("prime-order point")}")
+    count += 1
+  }
+  assert_eq(count, wanted)
+}
+
+fn test_wycheproof_ecdsa() -> ! {
+  wycheproof("ecdsa", 484)
+}
+
+fn test_wycheproof_ed25519() -> ! {
+  wycheproof("ed25519", 210)
+}
+
+fn test_wycheproof_rsa() -> ! {
+  wycheproof("rsa", 259)
+}

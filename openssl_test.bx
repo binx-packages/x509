@@ -1,0 +1,143 @@
+/*
+  openssl_test.bx: keys, certificates and requests made by OpenSSL
+  (tools/make_openssl.sh). The other way, OpenSSL reading this package's,
+  is tools/interop.sh.
+*/
+
+import crypto
+import fs
+import x509
+
+let KINDS = ["rsa", "p256", "ed25519"]
+
+private fn file(name: String) -> String! {
+  fs.read("testdata/openssl/{name}.pem")
+}
+
+fn test_reads_certificates() -> ! {
+  let c = x509.parse_pem(file("server_rsa")?)
+  assert_eq(c.version, 3)
+  assert_eq(c.subject.text(), "CN=shop.example")
+  assert_eq(c.issuer.text(), "C=CA, O=Café Montréal, CN=Test CA rsa")
+  assert_eq(c.issuer.get("O"), "Café Montréal")
+  assert_eq(c.names().join(" "), "shop.example *.shop.example 192.0.2.10 2001:db8::1 help@shop.example https://api.shop.example/v1")
+  assert_eq(c.directory_names[0].text(), "L=Laval")
+  assert(c.has_other_names, "other name")
+  assert(c.has_basic_constraints and not c.ca, "not an authority")
+  assert_eq(c.key_usages().join(" "), "digitalSignature keyEncipherment")
+  assert(c.allows("server") and c.allows("client") and not c.allows("code"), "usages")
+  assert_eq(c.ocsp_urls.join(" "), "http://ocsp.shop.example")
+  assert_eq(c.issuer_urls.join(" "), "http://ca.shop.example/ca.crt")
+  assert_eq(c.crl_urls.join(" "), "http://ca.shop.example/ca.crl")
+  assert_eq(c.policies.join(" "), "2.23.140.1.2.1")
+  assert_eq(c.public_key.text(), "P-256")
+  assert_eq(c.signature_algorithm.name(), "SHA-256 with RSA")
+  assert(not c.is_self_issued(), "issued by the authority")
+  assert_eq(c.pem(), file("server_rsa")?)
+
+  let ca = x509.parse_pem(file("ca_rsa")?)
+  assert(ca.ca, "an authority")
+  assert_eq(ca.path_len, 1)
+  assert_eq(ca.key_usages().join(" "), "keyCertSign cRLSign")
+  assert_eq(ca.public_key.text(), "RSA 2048")
+  assert(ca.is_self_issued(), "self-signed")
+  assert_eq(ca.subject_key_id.hex(), c.authority_key_id.hex())
+  assert_eq(ca.permitted.len(), 5)
+  assert_eq(ca.excluded.len(), 1)
+}
+
+fn test_checks_chains() -> ! {
+  for kind in KINDS {
+    let ca = x509.parse_pem(file("ca_{kind}")?)
+    let cert = x509.parse_pem(file("server_{kind}")?)
+    for name in ["shop.example", "WWW.Shop.Example.", "192.0.2.10", "2001:DB8:0::1"] {
+      let chain = x509.verify(cert, x509.Check(roots: [ca], name: name))
+      assert_eq(chain.len(), 2)
+    }
+    cert.check_signed_by(ca)?
+
+    // Each authority has the same name but for its kind, and another key.
+    for other in KINDS {
+      if other == kind {
+        continue
+      }
+      var reason = "trusted"
+      cert.check_signed_by(x509.parse_pem(file("ca_{other}")?)?) catch e {
+        reason = e.fields["reason"] ?? ""
+      }
+      assert_eq(reason, "signature")
+    }
+  }
+}
+
+fn test_reads_keys() -> ! {
+  for kind in KINDS {
+    let key = x509.private_key_pem(file(kind)?)
+    assert_eq(key.kind, kind)
+    assert_eq(key.public_key().pem(), file("{kind}_public")?)
+    let signature = key.sign("Laval".to_bytes())
+    assert(key.public_key().verify("Laval".to_bytes(), signature), "its own signature")
+    assert(not key.public_key().verify("Lachine".to_bytes(), signature), "another text")
+  }
+
+  // The older forms, both ways.
+  assert_eq(x509.private_key_pem(file("rsa_old")?).old_pem(), file("rsa_old")?)
+  assert_eq(x509.private_key_pem(file("p256_old")?).old_pem(), file("p256_old")?)
+  assert_eq(x509.private_key_pem(file("rsa_old")?).pem(), file("rsa")?)
+  assert_eq(x509.private_key_pem(file("ed25519")?).pem(), file("ed25519")?)
+  assert_eq(x509.public_key_pem(file("rsa_old_public")?).pem(), file("rsa_public")?)
+  let again = x509.private_key_pem(x509.private_key_pem(file("p256_old")?).pem())
+  assert(again.public_key().same(x509.public_key_pem(file("p256_public")?)?), "the same key")
+}
+
+fn test_refuses_other_keys() -> ! {
+  for name in ["p384", "p384_old"] {
+    x509.private_key_pem(file(name)?) catch e {
+      assert_eq(e.message, "x509: private keys of the kind another curve than P-256 can't be used: RSA, P-256 and Ed25519 can")
+      continue
+    }
+    assert(false, "{name} was read")
+  }
+  for name in ["encrypted", "encrypted_old"] {
+    x509.private_key_pem(file(name)?) catch e {
+      assert(e.message.contains("encrypted"), e.message)
+      continue
+    }
+    assert(false, "{name} was read")
+  }
+
+  let public = x509.public_key_pem(file("p384_public")?)
+  assert_eq(public.kind, "")
+  assert_eq(public.text(), "ECDSA")
+  assert(not public.verify("a".to_bytes(), "b".to_bytes()), "never")
+}
+
+fn test_reads_requests() -> ! {
+  for kind in KINDS {
+    let r = x509.parse_request_pem(file("request_{kind}")?)
+    assert_eq(r.subject.text(), "CN=shop.example")
+    assert_eq(r.names().join(" "), "shop.example 192.0.2.10")
+    assert_eq(r.public_key.kind, kind)
+    assert_eq(r.pem(), file("request_{kind}")?)
+  }
+}
+
+// The sample keys are what std/crypto takes.
+fn test_std_reads_them() -> ! {
+  let key = x509.private_key_pem(file("p256_old")?)
+  let raw = crypto.p256_sign(key.pem(), "Laval".to_bytes())
+  assert(key.public_key().verify("Laval".to_bytes(), x509.ecdsa_der(raw)?), "std's signature in DER")
+  assert((x509.ecdsa_raw(x509.ecdsa_der(raw)?) ?? raw.slice(0, 1)) == raw, "and back")
+}
+
+// Authorities with OpenSSL's keys, of every kind.
+fn test_issues_with_every_key() -> ! {
+  for kind in KINDS {
+    let key = x509.private_key_pem(file(kind)?)
+    let ca = x509.self_signed(x509.ca_template("Laval Test CA", 90)?, key)
+    let c = x509.issue(x509.server_template(["shop.example"], 9)?, key.public_key()?, ca, key)
+    assert_eq(x509.verify(c, x509.Check(roots: [ca], name: "shop.example"))?.len(), 2)
+    let asked = x509.parse_request(x509.request(x509.server_template(["shop.example"], 9)?, key)?.der)
+    assert_eq(asked.public_key.kind, kind)
+  }
+}

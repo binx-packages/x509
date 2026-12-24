@@ -1,0 +1,19 @@
+x509, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+testdata/ holds test vectors of others, rewritten as one line each by
+tools/make_testdata.py:
+
+  limbo.txt          a selection of x509-limbo
+                     (https://github.com/C2SP/x509-limbo), Apache License 2.0
+  wycheproof_*.txt   from Wycheproof (https://github.com/C2SP/wycheproof),
+                     Copyright Google LLC and contributors, Apache License 2.0
+  pkits.txt          a selection of the Public Key Interoperability Test Suite
+                     of NIST (https://csrc.nist.gov/projects/pki-testing), a
+                     work of the United States government, in the public domain
+
+testdata/LICENSE-Apache-2.0 is the license of the first two. The keys and
+certificates in testdata/openssl were made with tools/make_openssl.sh; the
+keys are public, so never use them.

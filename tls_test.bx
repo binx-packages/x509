@@ -1,0 +1,77 @@
+/*
+  tls_test.bx: certificates made here, used by std/tls (both sides) in
+  real TLS connections.
+*/
+
+import fs
+import tls
+import x509
+
+let FOLDER = "testdata/made"
+let PORT = 27941
+
+private fn make_files(kind: String) -> ! {
+  let ca_key = if kind == "p256" { x509.generate_p256()? } else { x509.private_key_pem(fs.read("testdata/openssl/{kind}.pem")?)? }
+  let ca = x509.self_signed(x509.ca_template("Montreal Test CA", 30)?, ca_key)
+  fs.write("{FOLDER}/ca.pem", ca.pem())
+
+  let key = x509.generate_p256()
+  let server = x509.issue(x509.server_template(["localhost", "127.0.0.1"], 9)?, key.public_key()?, ca, ca_key)
+  fs.write("{FOLDER}/server.pem", server.pem())
+  fs.write("{FOLDER}/server.key", key.pem())
+
+  let mine = x509.generate_p256()
+  let client = x509.issue(x509.client_template("payments", 9)?, mine.public_key()?, ca, ca_key)
+  fs.write("{FOLDER}/client.pem", client.pem())
+  fs.write("{FOLDER}/client.key", mine.old_pem()?)
+
+  let other = x509.self_signed(x509.ca_template("Other CA", 30)?, x509.generate_p256()?)
+  fs.write("{FOLDER}/other.pem", other.pem())
+}
+
+private fn greet(l: tls.Listener) {
+  while true {
+    match l.accept() {
+      some(c) -> {
+        // The handshake, and so the client's name, comes with the first write.
+        c.write("hello ")
+        c.write(c.peer_subject())
+        c.close()
+      }
+      none -> return
+    }
+  }
+}
+
+fn test_real_connections() -> ! {
+  if not fs.exists(FOLDER) {
+    fs.make_dir(FOLDER)
+  }
+  var port = PORT
+  for kind in ["p256", "rsa"] {
+    make_files(kind)
+    let l = tls.listen_clients(port, "{FOLDER}/server.pem", "{FOLDER}/server.key", "{FOLDER}/ca.pem")
+    spawn greet(l)
+
+    let c = tls.connect_using("localhost", port, tls.Client("{FOLDER}/ca.pem", "{FOLDER}/client.pem", "{FOLDER}/client.key", []), 5000)
+    var said = ""
+    while not said.contains("payments") {
+      let more = c.read() ?? ""
+      if more == "" {
+        break
+      }
+      said = said + more
+    }
+    assert(said.starts_with("hello ") and said.contains("payments"), said)
+    c.close()
+
+    // Another authority's file doesn't trust this server.
+    match tls.connect_using("localhost", port, tls.Client("{FOLDER}/other.pem", "", "", []), 5000) {
+      ok(_) -> assert(false, "trusted")
+      err(e) -> assert(e.message != "", "why")
+    }
+    l.close_listener()
+    port += 1
+  }
+  fs.remove_all(FOLDER)
+}

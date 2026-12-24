@@ -8,7 +8,7 @@ import crypto
 import fs
 import x509
 
-let KINDS = ["rsa", "p256", "p384", "ed25519"]
+let KINDS = ["rsa", "p256", "p384", "p521", "ed25519"]
 
 private fn file(name: String) -> String! {
   fs.read("testdata/openssl/{name}.pem")
@@ -84,6 +84,7 @@ fn test_reads_keys() -> ! {
   assert_eq(x509.private_key_pem(file("rsa_old")?).old_pem(), file("rsa_old")?)
   assert_eq(x509.private_key_pem(file("p256_old")?).old_pem(), file("p256_old")?)
   assert_eq(x509.private_key_pem(file("p384_old")?).old_pem(), file("p384_old")?)
+  assert_eq(x509.private_key_pem(file("p521_old")?).old_pem(), file("p521_old")?)
   assert_eq(x509.private_key_pem(file("rsa_old")?).pem(), file("rsa")?)
   assert_eq(x509.private_key_pem(file("ed25519")?).pem(), file("ed25519")?)
   assert_eq(x509.public_key_pem(file("rsa_old_public")?).pem(), file("rsa_public")?)
@@ -92,9 +93,9 @@ fn test_reads_keys() -> ! {
 }
 
 fn test_refuses_other_keys() -> ! {
-  for name in ["p521", "p521_old"] {
+  for name in ["k256", "k256_old"] {
     x509.private_key_pem(file(name)?) catch e {
-      assert_eq(e.message, "x509: private keys of the kind another curve than P-256 and P-384 can't be used: RSA, P-256, P-384 and Ed25519 can")
+      assert_eq(e.message, "x509: private keys of the kind another curve than P-256, P-384 and P-521 can't be used: RSA, P-256, P-384, P-521 and Ed25519 can")
       continue
     }
     assert(false, "{name} was read")
@@ -107,7 +108,7 @@ fn test_refuses_other_keys() -> ! {
     assert(false, "{name} was read")
   }
 
-  let public = x509.public_key_pem(file("p521_public")?)
+  let public = x509.public_key_pem(file("k256_public")?)
   assert_eq(public.kind, "")
   assert_eq(public.text(), "ECDSA")
   assert(not public.verify("a".to_bytes(), "b".to_bytes()), "never")
@@ -131,6 +132,8 @@ fn test_std_reads_them() -> ! {
   assert((x509.ecdsa_raw(x509.ecdsa_der(raw)?) ?? raw.slice(0, 1)) == raw, "and back")
   let large = crypto.p384_sign(x509.private_key_pem(file("p384")?).pem(), "Laval".to_bytes())
   assert((x509.ecdsa_raw_of(x509.ecdsa_der(large)?, 48) ?? raw) == large, "P-384's too")
+  let largest = crypto.p521_sign(x509.private_key_pem(file("p521")?).pem(), "Laval".to_bytes())
+  assert((x509.ecdsa_raw_of(x509.ecdsa_der(largest)?, 66) ?? raw) == largest, "P-521's too")
   assert((x509.ecdsa_raw(x509.ecdsa_der(large)?) ?? raw) == raw, "too long for P-256")
 }
 
@@ -170,10 +173,30 @@ fn test_p384_alone() -> ! {
   assert(false, "{off.text()} was read")
 }
 
+// New keys of the two kinds that are only for who asks.
+fn test_p521_and_new_rsa_keys() -> ! {
+  let key = x509.generate_p521()
+  let public = key.public_key()
+  assert_eq("{public.text()} {public.bits} {public.key.len()}", "P-521 521 133")
+  let signature = key.sign("Laval".to_bytes())
+  assert(public.verify("Laval".to_bytes(), signature), "its own signature")
+  assert(not public.verify("Lachine".to_bytes(), signature), "another text")
+  assert(not public.verify_with("Laval".to_bytes(), signature, crypto.Sha256), "another hash")
+  let short = x509.write_der(0x30, x509.write_der(2, Bytes.from_list([1]) ?? "".to_bytes()) + x509.write_der(4, "short".to_bytes()))
+  let said = x509.sec1_number(short, 66) catch e {
+    e.message.to_bytes()
+  }
+  assert_eq(said.to_string() ?? "", "x509: a P-521 private key isn't 66 bytes")
+
+  let rsa = x509.generate_rsa(2048)
+  assert_eq(rsa.public_key().text(), "RSA 2048")
+  assert(rsa.public_key().verify("Laval".to_bytes(), rsa.sign("Laval".to_bytes())?), "its own signature")
+}
+
 // Each hash with each kind of key, and RSA's both paddings; not the ones
 // that are rare or weak.
 fn test_every_signature() {
-  for key in ["rsa", "pss", "p256", "p384"] {
+  for key in ["rsa", "pss", "p256", "p384", "p521"] {
     for hash in ["256", "384", "512"] {
       assert_eq("{key} {hash} {why_not("signed_{key}_{hash}")}", "{key} {hash} ok")
     }
@@ -181,8 +204,8 @@ fn test_every_signature() {
   let pss = "algorithm: x509: an RSA-PSS signature with unusual settings: SHA-256, SHA-384 or SHA-512, for MGF1 too, and a salt as long can be checked"
   assert_eq(why_not("bad_pss_salt"), pss)
   assert_eq(why_not("bad_pss_mask"), pss)
-  assert_eq(why_not("bad_p521"), "algorithm: x509: keys of the kind ECDSA can't be used: RSA, P-256, P-384 and Ed25519 can")
-  assert_eq(why_not("bad_sha224"), "algorithm: x509: signatures with 1.2.840.113549.1.1.14 can't be checked: RSA, ECDSA (P-256 and P-384) with SHA-256, SHA-384 or SHA-512, and Ed25519 can")
+  assert_eq(why_not("bad_k256"), "algorithm: x509: keys of the kind ECDSA can't be used: RSA, P-256, P-384, P-521 and Ed25519 can")
+  assert_eq(why_not("bad_sha224"), "algorithm: x509: signatures with 1.2.840.113549.1.1.14 can't be checked: RSA, ECDSA (P-256, P-384 and P-521) with SHA-256, SHA-384 or SHA-512, and Ed25519 can")
 }
 
 // Authorities with OpenSSL's keys, of every kind.

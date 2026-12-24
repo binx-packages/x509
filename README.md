@@ -24,7 +24,7 @@ fn main() -> ! {
 - **Strict**: only DER in its one valid form. A length or number longer than it needs to be, data after the end, an extension written twice, or two signature algorithms that differ: refused.
 - **Refuses what it doesn't know**: a critical extension this package doesn't act on makes `verify` fail.
 - **Safe on hostile input**: at most 1 MB a certificate, and limits on signatures checked and names compared, so a chain made to be slow is refused.
-- **Keys**: RSA (2048 bits or more, with PKCS#1 v1.5 or PSS), ECDSA P-256 and P-384, each with SHA-256, SHA-384 or SHA-512, and Ed25519. No dependencies: the cryptography is `std/crypto`'s.
+- **Keys**: RSA (2048 bits or more, with PKCS#1 v1.5 or PSS), ECDSA P-256, P-384 and P-521, each with SHA-256, SHA-384 or SHA-512, and Ed25519. No dependencies: the cryptography is `std/crypto`'s.
 
 Read [Not here](#not-here) before you use it for public web sites: revocation isn't checked.
 
@@ -97,7 +97,7 @@ A certificate that is itself in `roots` is trusted, once its dates, name and use
 | `extensions`, `extension(oid)`, `unknown_critical` | Every extension, as its identifier and DER |
 | `is_for(name)`, `is_self_issued()`, `check_signed_by(issuer)`, `text()` | `check_signed_by` checks the signature only: use `verify` to trust |
 
-`PublicKey` has `kind` (`"rsa"`, `"p256"`, `"p384"`, `"ed25519"`, or `""` for one this package can't use), `bits`, `key`, `der`, `pem()`, `same(other)`, `text()` and `verify(data, signature)`, which takes the kind's usual hash (SHA-384 for P-384, else SHA-256); `verify_with(data, signature, crypto.Sha512)` takes the one you say, and `verify_pss(data, signature, hash)` is for RSA-PSS. ECDSA signatures are in DER, as everywhere in X.509; `x509.ecdsa_raw` and `x509.ecdsa_der` change them to and from the 64 bytes of JWT's ES256; for the 96 of ES384, `x509.ecdsa_raw_of(signature, 48)` and the same `ecdsa_der`. `x509.public_key(der)` and `x509.public_key_pem(text)` read a key alone (SPKI, and PKCS#1 in PEM).
+`PublicKey` has `kind` (`"rsa"`, `"p256"`, `"p384"`, `"p521"`, `"ed25519"`, or `""` for one this package can't use), `bits`, `key`, `der`, `pem()`, `same(other)`, `text()` and `verify(data, signature)`, which takes the kind's usual hash (SHA-384 for P-384, SHA-512 for P-521, else SHA-256); `verify_with(data, signature, crypto.Sha512)` takes the one you say, and `verify_pss(data, signature, hash)` is for RSA-PSS. ECDSA signatures are in DER, as everywhere in X.509; `x509.ecdsa_raw` and `x509.ecdsa_der` change them to and from the 64 bytes of JWT's ES256; for the 96 of ES384, `x509.ecdsa_raw_of(signature, 48)` and the same `ecdsa_der`. `x509.public_key(der)` and `x509.public_key_pem(text)` read a key alone (SPKI, and PKCS#1 in PEM).
 
 ## Making certificates
 
@@ -140,7 +140,7 @@ let answer = x509.issue(asked.server_template(90), asked.public_key, ca, ca_key)
 
 | Function | |
 |---|---|
-| `x509.generate_p256()`, `x509.generate_p384()`, `x509.generate_ed25519() -> PrivateKey!` | A new key |
+| `x509.generate_p256()`, `x509.generate_p384()`, `x509.generate_p521()`, `x509.generate_ed25519()`, `x509.generate_rsa(bits) -> PrivateKey!` | A new key |
 | `x509.private_key_pem(text)`, `x509.private_key(der) -> PrivateKey!` | PKCS#8, and in PEM also SEC1 (`EC PRIVATE KEY`) and PKCS#1 (`RSA PRIVATE KEY`). A test signature proves the parts belong together |
 | `x509.ed25519_key(seed) -> PrivateKey!` | From its 32 bytes |
 
@@ -178,8 +178,7 @@ Go is faster at everything but P-256 chains, where they're close.
 ## Not here
 
 - **Revocation**: neither lists (CRLs) nor OCSP are checked; their addresses are given.
-- **P-521, ML-DSA, SHA-1**, and RSA-PSS with other settings than TLS's (one hash, and a salt as long as it): `verify` fails with `algorithm`.
-- **Making RSA keys**: `std/crypto` can't. Existing RSA keys sign.
+- **Ed448, ML-DSA, SHA-1**, and RSA-PSS with other settings than TLS's (one hash, and a salt as long as it): `verify` fails with `algorithm`.
 - Encrypted private keys: decrypt them first (`openssl pkcs8`).
 - Certificate policies: read, not enforced; a chain that makes its policies critical constraints is refused.
 - The computer's own list of authorities: give yours in `roots`.

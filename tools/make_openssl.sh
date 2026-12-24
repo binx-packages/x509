@@ -16,10 +16,12 @@ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out p384.pem
 openssl pkey -in p384.pem -traditional -out p384_old.pem
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -out p521.pem
 openssl pkey -in p521.pem -traditional -out p521_old.pem
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp256k1 -out k256.pem
+openssl pkey -in k256.pem -traditional -out k256_old.pem
 openssl genpkey -algorithm ed25519 -out ed25519.pem
 openssl pkcs8 -topk8 -in p256.pem -passout pass:montreal -out encrypted.pem
 openssl pkey -in rsa.pem -traditional -aes128 -passout pass:montreal -out encrypted_old.pem
-for k in rsa p256 ed25519 p384 p521; do openssl pkey -in $k.pem -pubout -out ${k}_public.pem; done
+for k in rsa p256 ed25519 p384 p521 k256; do openssl pkey -in $k.pem -pubout -out ${k}_public.pem; done
 
 cat > ca.cnf <<'C'
 [ca]
@@ -49,7 +51,7 @@ otherName = 1.2.3.4;UTF8:code
 L = Laval
 C
 
-for k in rsa p256 p384 ed25519; do
+for k in rsa p256 p384 p521 ed25519; do
   openssl req -new -x509 -key $k.pem -subj "/C=CA/O=Café Montréal/CN=Test CA $k" -utf8 \
     -config ca.cnf -extensions ca -days 36500 -out ca_$k.pem
   openssl req -new -key p256.pem -subj "/CN=shop.example" -addext "subjectAltName=DNS:shop.example,IP:192.0.2.10" \
@@ -73,9 +75,10 @@ for h in 256 384 512; do
   signed signed_pss_$h rsa -sha$h $pss -sigopt rsa_pss_saltlen:digest
   signed signed_p256_$h p256 -sha$h
   signed signed_p384_$h p384 -sha$h
+  signed signed_p521_$h p521 -sha$h
 done
 signed bad_pss_salt rsa -sha256 $pss -sigopt rsa_pss_saltlen:20
 signed bad_pss_mask rsa -sha256 $pss -sigopt rsa_pss_saltlen:digest -sigopt rsa_mgf1_md:sha1
-signed bad_p521 p521 -sha512
+signed bad_k256 k256 -sha256
 signed bad_sha224 rsa -sha224
 rm request.tmp ca.cnf

@@ -17,7 +17,7 @@
   Reading is strict DER: a length or a number written longer than it needs
   to be, bytes left over, an extension twice are refused. Signatures and
   keys are std/crypto's (mbedTLS and Monocypher): RSA (PKCS#1 v1.5 and PSS) and
-  ECDSA (P-256 and P-384) with SHA-256, SHA-384 or SHA-512, and Ed25519. This
+  ECDSA (P-256, P-384 and P-521) with SHA-256, SHA-384 or SHA-512, and Ed25519. This
   package does no arithmetic on keys.
 
   Contents:
@@ -701,6 +701,7 @@ let RSA = "1.2.840.113549.1.1.1"
 let EC = "1.2.840.10045.2.1"
 let P256 = "1.2.840.10045.3.1.7"
 let P384 = "1.3.132.0.34"
+let P521 = "1.3.132.0.35"
 let ED25519 = "1.3.101.112"
 let RSA_SHA256 = "1.2.840.113549.1.1.11"
 let RSA_SHA384 = "1.2.840.113549.1.1.12"
@@ -768,16 +769,51 @@ private fn read_algorithm(d: Der) -> Algorithm! {
   Algorithm(der_oid(items[0])?, params, d.raw)
 }
 
+// A curve this package uses: what its keys are called here, its name in a
+// certificate, its size in bits, and that of one of its numbers in bytes.
+type Curve {
+  kind: String
+  oid: String
+  bits: Int
+  size: Int
+}
+
+private fn curves() -> List[Curve] {
+  [Curve("p256", P256, 256, 32), Curve("p384", P384, 384, 48), Curve("p521", P521, 521, 66)]
+}
+
+// The curve of a key's algorithm; none for another one, and for what isn't
+// a curve's.
+private fn curve_of(algorithm: Algorithm) -> Curve? {
+  for c in curves() {
+    if algorithm.oid == EC and algorithm.params == known_oid(c.oid) {
+      return c
+    }
+  }
+  none
+}
+
+// A public point, 0x04 x y, from any of its forms; empty when it isn't on
+// the curve.
+private fn whole_point(c: Curve, point: Bytes) -> Bytes {
+  let whole: Bytes! = match c.kind {
+    "p256" -> crypto.p256_point(crypto.p256_from_point(point) catch "")
+    "p384" -> crypto.p384_point(crypto.p384_from_point(point) catch "")
+    _ -> crypto.p521_point(crypto.p521_from_point(point) catch "")
+  }
+  whole catch "".to_bytes()
+}
+
 /*
-  A public key. `kind` is "rsa", "p256", "p384" or "ed25519", or "" for one
-  this package can read around but not use (P-521, DSA...); `der` is its
+  A public key. `kind` is "rsa", "p256", "p384", "p521" or "ed25519", or ""
+  for one this package can read around but not use (DSA, Ed448...); `der` is its
   SubjectPublicKeyInfo.
 */
 type PublicKey {
   kind: String = ""
   algorithm: Algorithm = Algorithm()
 
-  // 2048, 3072, 4096... for RSA; 384 for P-384; 256 for the others; 0 when unknown.
+  // 2048, 3072, 4096... for RSA; 384 for P-384; 521 for P-521; 256 for the others; 0 when unknown.
   bits: Int = 0
 
   // The key itself: a curve's point (0x04, x, y), Ed25519's 32 bytes, RSA's
@@ -801,6 +837,7 @@ type PublicKey {
       "rsa" -> "RSA {self.bits}"
       "p256" -> "P-256"
       "p384" -> "P-384"
+      "p521" -> "P-521"
       "ed25519" -> "Ed25519"
       _ -> self.algorithm.name()
     }
@@ -809,11 +846,15 @@ type PublicKey {
   /*
     Whether `signature` signs `data`, by the algorithm this kind of key
     signs with here: RSA PKCS#1 v1.5 or ECDSA on P-256 (in DER) with
-    SHA-256, ECDSA on P-384 with SHA-384, or Ed25519. false for anything
-    malformed, and for a key of another kind.
+    SHA-256, ECDSA on P-384 with SHA-384 and on P-521 with SHA-512, or
+    Ed25519. false for anything malformed, and for a key of another kind.
   */
   fn verify(self, data: Bytes, signature: Bytes) -> Bool {
-    let hash = if self.kind == "p384" { crypto.Sha384 } else { crypto.Sha256 }
+    let hash = match self.kind {
+      "p384" -> crypto.Sha384
+      "p521" -> crypto.Sha512
+      _ -> crypto.Sha256
+    }
     self.verify_with(data, signature, hash)
   }
 
@@ -824,6 +865,7 @@ type PublicKey {
       "rsa" -> crypto.rsa_verify_with(self.pem(), data, signature, hash)
       "p256" -> crypto.p256_verify_der_with(self.pem(), data, signature, hash)
       "p384" -> crypto.p384_verify_der_with(self.pem(), data, signature, hash)
+      "p521" -> crypto.p521_verify_der_with(self.pem(), data, signature, hash)
       "ed25519" -> signature.len() == 64 and is_point_text(signature.slice(0, 32)) and crypto.ed25519_verify(self.key, data, signature)
       _ -> false
     }
@@ -878,24 +920,15 @@ private fn read_public_key(d: Der) -> PublicKey! {
     return PublicKey("rsa", algorithm, rsa_bits(bits)?, bits, d.raw)
   }
 
-  if algorithm.oid == EC and algorithm.params == known_oid(P256) {
-    let point = whole_bits(items[1], "a public key")
-    let text = crypto.p256_from_point(point) catch ""
-    let whole = crypto.p256_point(text) catch "".to_bytes()
-    if whole.len() != 65 {
-      bad("a P-256 key isn't a point on the curve")?
+  match curve_of(algorithm) {
+    some(c) -> {
+      let whole = whole_point(c, whole_bits(items[1], "a public key")?)
+      if whole.len() != 1 + 2 * c.size {
+        bad("a P-{c.bits} key isn't a point on the curve")?
+      }
+      return PublicKey(c.kind, algorithm, c.bits, whole, d.raw)
     }
-    return PublicKey("p256", algorithm, 256, whole, d.raw)
-  }
-
-  if algorithm.oid == EC and algorithm.params == known_oid(P384) {
-    let point = whole_bits(items[1], "a public key")
-    let text = crypto.p384_from_point(point) catch ""
-    let whole = crypto.p384_point(text) catch "".to_bytes()
-    if whole.len() != 97 {
-      bad("a P-384 key isn't a point on the curve")?
-    }
-    return PublicKey("p384", algorithm, 384, whole, d.raw)
+    none -> {}
   }
 
   if algorithm.oid == ED25519 {
@@ -973,7 +1006,8 @@ fn ecdsa_raw(signature: Bytes) -> Bytes? {
   ecdsa_raw_of(signature, 32)
 }
 
-// The same with r and s of `size` bytes each: 48 for P-384 (JWT's ES384).
+// The same with r and s of `size` bytes each: 48 for P-384 (JWT's
+// ES384), 66 for P-521 (ES512).
 fn ecdsa_raw_of(signature: Bytes, size: Int) -> Bytes? {
   match ecdsa_parts(signature, size) {
     ok(b) -> b
@@ -998,11 +1032,11 @@ private fn ecdsa_parts(signature: Bytes, size: Int) -> Bytes! {
   out
 }
 
-// r and s as a DER signature: 32 bytes each for P-256, 48 for P-384.
-// Invalid when it's neither 64 nor 96 bytes.
+// r and s as a DER signature: 32 bytes each for P-256, 48 for P-384, 66
+// for P-521. Invalid when it's of another size.
 fn ecdsa_der(raw: Bytes) -> Bytes! {
-  if raw.len() != 64 and raw.len() != 96 {
-    bad("an ECDSA signature is 64 bytes (P-256) or 96 (P-384), r and s")?
+  if raw.len() != 64 and raw.len() != 96 and raw.len() != 132 {
+    bad("an ECDSA signature is 64 bytes (P-256), 96 (P-384) or 132 (P-521), r and s")?
   }
   let half = raw.len() / 2
   write_seq([write_integer(raw.slice(0, half)), write_integer(raw.slice(half, raw.len()))])
@@ -1067,12 +1101,12 @@ let SIGNED_BY = {
 private fn check_signature(key: PublicKey, algorithm: Algorithm, data: Bytes, signature: Bytes) -> ! {
   let wanted = SIGNED_BY[algorithm.oid] ?? ""
   if wanted == "" {
-    refuse("algorithm", "signatures with {algorithm.name()} can't be checked: RSA, ECDSA (P-256 and P-384) with SHA-256, SHA-384 or SHA-512, and Ed25519 can")?
+    refuse("algorithm", "signatures with {algorithm.name()} can't be checked: RSA, ECDSA (P-256, P-384 and P-521) with SHA-256, SHA-384 or SHA-512, and Ed25519 can")?
   }
   if key.kind == "" {
-    refuse("algorithm", "keys of the kind {key.text()} can't be used: RSA, P-256, P-384 and Ed25519 can")?
+    refuse("algorithm", "keys of the kind {key.text()} can't be used: RSA, P-256, P-384, P-521 and Ed25519 can")?
   }
-  let kind = if key.kind == "p256" or key.kind == "p384" { "ec" } else { key.kind }
+  let kind = if key.kind.starts_with("p") { "ec" } else { key.kind }
   let pss = algorithm.oid == RSA_PSS
   if kind != wanted or not pss and not is_plain(algorithm, wanted == "rsa") {
     refuse("signature", "signed with {algorithm.name()}, which isn't what a {key.text()} key signs with")?
@@ -2277,8 +2311,8 @@ private fn uri_host(uri: String) -> String {
 // ================================================================ private keys
 
 /*
-  A private key: "rsa", "p256", "p384" or "ed25519". `der` is PKCS#8, not encrypted:
-  keep it secret (logs and json.encode hide it).
+  A private key: "rsa", "p256", "p384", "p521" or "ed25519". `der` is PKCS#8,
+  not encrypted: keep it secret (logs and json.encode hide it).
 */
 type PrivateKey {
   kind: String
@@ -2302,6 +2336,7 @@ type PrivateKey {
       "rsa" -> pem("RSA PRIVATE KEY", inner)
       "p256" -> self.sec1(P256, 32)
       "p384" -> self.sec1(P384, 48)
+      "p521" -> self.sec1(P521, 66)
       _ -> Invalid("x509: an Ed25519 key has no older form than PKCS#8", {"reason": "algorithm"})
     }
   }
@@ -2318,18 +2353,20 @@ type PrivateKey {
       "rsa" -> public_key(crypto.rsa_public_key(self.pem())?)
       "p256" -> public_key_pem(crypto.p256_public_key(self.pem())?)
       "p384" -> public_key_pem(crypto.p384_public_key(self.pem())?)
+      "p521" -> public_key_pem(crypto.p521_public_key(self.pem())?)
       _ -> public_key(write_seq([write_seq([known_oid(ED25519)]), write_bits(crypto.ed25519_public_key(seed_of(self.der)?))]))
     }
   }
 
   // The signature of `data`, as `PublicKey.verify` checks it: RSA PKCS#1
   // v1.5 or ECDSA on P-256 (in DER) with SHA-256, ECDSA on P-384 with
-  // SHA-384, or Ed25519.
+  // SHA-384 and on P-521 with SHA-512, or Ed25519.
   fn sign(self, data: Bytes) -> Bytes! {
     match self.kind {
       "rsa" -> crypto.rsa_sign(self.pem(), data)
       "p256" -> crypto.p256_sign_der(self.pem(), data)
       "p384" -> crypto.p384_sign_der(self.pem(), data)
+      "p521" -> crypto.p521_sign_der(self.pem(), data)
       _ -> crypto.ed25519_sign(seed_of(self.der)?, data)
     }
   }
@@ -2341,6 +2378,7 @@ private fn signing_algorithm(key: PrivateKey) -> Bytes {
     "rsa" -> write_seq([known_oid(RSA_SHA256), write_der(0x05, "".to_bytes())])
     "p256" -> write_seq([known_oid(ECDSA_SHA256)])
     "p384" -> write_seq([known_oid(ECDSA_SHA384)])
+    "p521" -> write_seq([known_oid(ECDSA_SHA512)])
     _ -> write_seq([known_oid(ED25519)])
   }
 }
@@ -2354,6 +2392,18 @@ fn generate_p256() -> PrivateKey! {
 // other side asks for it.
 fn generate_p384() -> PrivateKey! {
   private_key_pem(crypto.p384_generate())
+}
+
+// A new P-521 key: only when the other side asks for it. Browsers don't take
+// its certificates.
+fn generate_p521() -> PrivateKey! {
+  private_key_pem(crypto.p521_generate())
+}
+
+// A new RSA key of `bits` bits: 2048 to 8192, a multiple of 8 (another size
+// panics). It takes 0.1 s for 2048 bits, more for a larger one.
+fn generate_rsa(bits: Int) -> PrivateKey! {
+  private_key_pem(crypto.rsa_generate(bits))
 }
 
 // A new Ed25519 key. Browsers don't take Ed25519 certificates: P-256 is the
@@ -2373,7 +2423,8 @@ fn ed25519_key(seed: Bytes) -> PrivateKey! {
 /*
   A private key from PEM: PKCS#8 ("PRIVATE KEY"), PKCS#1 ("RSA PRIVATE KEY")
   or SEC1 ("EC PRIVATE KEY"); other blocks, like certificates, are skipped.
-  Invalid when it isn't a sound RSA, P-256, P-384 or Ed25519 key, or is encrypted.
+  Invalid when it isn't a sound RSA, P-256, P-384, P-521 or Ed25519 key, or is
+  encrypted.
 */
 fn private_key_pem(text: String) -> PrivateKey! {
   for b in pem_blocks(text) {
@@ -2402,18 +2453,14 @@ fn private_key(data: Bytes) -> PrivateKey! {
   }
   let algorithm = read_algorithm(items[1])
 
+  let curve = curve_of(algorithm) ?? Curve("", "", 0, 0)
   var key = PrivateKey("", data)
   if algorithm.oid == RSA {
     key.kind = "rsa"
-  } else if algorithm.oid == EC and (algorithm.params == known_oid(P256) or algorithm.params == known_oid(P384)) {
+  } else if curve.size > 0 {
     // Rewritten without the public key it may hold, which is then compared
     // with the one the private key gives.
-    let number = items[2].content
-    key = if algorithm.params == known_oid(P256) {
-      PrivateKey("p256", ec_pkcs8(P256, sec1_number(number, 32)?))
-    } else {
-      PrivateKey("p384", ec_pkcs8(P384, sec1_number(number, 48)?))
-    }
+    key = PrivateKey(curve.kind, ec_pkcs8(curve.oid, sec1_number(items[2].content, curve.size)?))
     let point = sec1_point(items[2].content)
     if point.len() > 0 and point != key.public_key().key {
       bad("the public key in a private key isn't its own")?
@@ -2421,8 +2468,8 @@ fn private_key(data: Bytes) -> PrivateKey! {
   } else if algorithm.oid == ED25519 {
     key = ed25519_key(seed_of(data)?)
   } else {
-    let what = if algorithm.oid == EC { "another curve than P-256 and P-384" } else { algorithm.name() }
-    return Invalid("x509: private keys of the kind {what} can't be used: RSA, P-256, P-384 and Ed25519 can", {"reason": "algorithm"})
+    let what = if algorithm.oid == EC { "another curve than P-256, P-384 and P-521" } else { algorithm.name() }
+    return Invalid("x509: private keys of the kind {what} can't be used: RSA, P-256, P-384, P-521 and Ed25519 can", {"reason": "algorithm"})
   }
 
   check_pair(key, key.public_key()?)?
@@ -2466,11 +2513,11 @@ private fn sec1_items(data: Bytes) -> List[Der]! {
   items
 }
 
-// The private number in an EC key: 32 bytes for P-256, 48 for P-384.
+// The private number in an EC key: 32 bytes for P-256, 48 for P-384, 66 for P-521.
 private fn sec1_number(data: Bytes, size: Int) -> Bytes! {
   let d = sec1_items(data)[1].content
   if d.len() != size {
-    bad("a P-{size * 8} private key isn't {size} bytes")?
+    bad("a P-{size == 66 ? 521 : size * 8} private key isn't {size} bytes")?
   }
   d
 }

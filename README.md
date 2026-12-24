@@ -155,7 +155,7 @@ For other formats built from the same parts: `x509.der(b)`, `der_at(b, at)`, `de
 ## Tested against
 
 - **[x509-limbo](https://github.com/C2SP/x509-limbo)**: 9,744 of its 9,810 cases get the wanted answer. The other 66 need what isn't here (revocation, SHA-384, ML-DSA) or are deliberate; the tests hold 316 of the cases, with every deliberate difference named. The main ones: missing key identifiers are accepted, as Go does; the common name is ignored, so it can't disagree; there's no list of public suffixes, so `*.co.uk` is an ordinary name.
-- **[NIST PKITS](https://csrc.nist.gov/projects/pki-testing)**: 83 certificates from the parts on signatures, dates, names, basic constraints, key usage and name constraints all get the right answer. Left out: revocation, policies, DSA.
+- **[NIST PKITS](https://csrc.nist.gov/projects/pki-testing)**: 83 certificates from the parts on signatures, dates, names, basic constraints, key usage and name constraints all get the right answer. Left out: revocation, policies, DSA, and some cases with self-issued certificates, separate CRL keys and very long serial numbers.
 - **[Wycheproof](https://github.com/C2SP/wycheproof)**: its 953 signatures for ECDSA P-256, Ed25519 and RSA 2048 with SHA-256.
 - **OpenSSL**, both ways: its keys, certificates and requests are read here, and `tools/interop.sh` has it check ours (with `-x509_strict`).
 - Real TLS connections with `std/tls`, certificates on both sides.

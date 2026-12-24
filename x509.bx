@@ -2481,7 +2481,11 @@ private fn make(t: Template, key: PublicKey, issuer: Name, issuer_id: Bytes, sig
   if to < from {
     bad("the certificate would end before it starts")?
   }
-  if t.subject.is_empty() and t.names.len() == 0 {
+  var named = t.names.len() > 0 or not t.subject.is_empty()
+  for e in t.extensions {
+    named = named or e.oid == EXT_SUBJECT_ALT_NAME
+  }
+  if not named {
     bad("a certificate needs a subject or a name")?
   }
   if issuer.is_empty() {

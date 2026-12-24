@@ -191,6 +191,12 @@ fn test_wrong_templates() -> ! {
   assert((nameless.extension("2.5.29.17") ?? x509.Extension(oid: "")).critical, "critical")
   assert_eq(outcome(nameless, x509.Check(roots: [root.cert], name: long)), "ok")
 
+  // They can also be written by hand, as an extension.
+  var own = x509.Template()
+  own.extensions = [x509.Extension("2.5.29.17", true, x509.write_der(0x30, x509.write_der(0x82, "shop.example".to_bytes())))]
+  let handmade = x509.issue(own, key.public_key()?, root.cert, root.key)
+  assert_eq(outcome(handmade, x509.Check(roots: [root.cert], name: "shop.example")), "ok")
+
   for bad in [["CN"], ["XX", "a"], ["C", "CAN"]] {
     match x509.name([bad]) {
       ok(_) -> assert(false, "made")

@@ -1143,7 +1143,7 @@ type Certificate {
   // an object identifier. One that doesn't say allows everything.
   fn allows(self, usage: String) -> Bool {
     let oid = USAGES[usage] ?? usage
-    self.usages.len() == 0 or has(self.usages, oid) or has(self.usages, "2.5.29.37.0")
+    usage == "any" or self.usages.len() == 0 or has(self.usages, oid) or has(self.usages, "2.5.29.37.0")
   }
 
   // Whether `at` (seconds since 1970) is within its dates.

@@ -24,9 +24,9 @@ fn main() -> ! {
 - **Strict**: only DER in its one valid form. A length or number longer than it needs to be, data after the end, an extension written twice, or two signature algorithms that differ: refused.
 - **Refuses what it doesn't know**: a critical extension this package doesn't act on makes `verify` fail.
 - **Safe on hostile input**: at most 1 MB a certificate, and limits on signatures checked and names compared, so a chain made to be slow is refused.
-- **Keys**: RSA (2048 bits or more), ECDSA P-256 and Ed25519, signing with SHA-256. No dependencies: the cryptography is `std/crypto`'s.
+- **Keys**: RSA (2048 bits or more, with PKCS#1 v1.5 or PSS), ECDSA P-256 and P-384, each with SHA-256, SHA-384 or SHA-512, and Ed25519. No dependencies: the cryptography is `std/crypto`'s.
 
-Read [Not here](#not-here) before you use it for public web sites: revocation isn't checked, and SHA-384 isn't supported.
+Read [Not here](#not-here) before you use it for public web sites: revocation isn't checked.
 
 ## Installing
 
@@ -97,7 +97,7 @@ A certificate that is itself in `roots` is trusted, once its dates, name and use
 | `extensions`, `extension(oid)`, `unknown_critical` | Every extension, as its identifier and DER |
 | `is_for(name)`, `is_self_issued()`, `check_signed_by(issuer)`, `text()` | `check_signed_by` checks the signature only: use `verify` to trust |
 
-`PublicKey` has `kind` (`"rsa"`, `"p256"`, `"ed25519"`, or `""` for one this package can't use), `bits`, `key`, `der`, `pem()`, `same(other)`, `text()` and `verify(data, signature)`. ECDSA signatures are in DER, as everywhere in X.509; `x509.ecdsa_raw` and `x509.ecdsa_der` change them to and from the 64 bytes of JWT. `x509.public_key(der)` and `x509.public_key_pem(text)` read a key alone (SPKI, and PKCS#1 in PEM).
+`PublicKey` has `kind` (`"rsa"`, `"p256"`, `"p384"`, `"ed25519"`, or `""` for one this package can't use), `bits`, `key`, `der`, `pem()`, `same(other)`, `text()` and `verify(data, signature)`, which takes the kind's usual hash (SHA-384 for P-384, else SHA-256); `verify_with(data, signature, crypto.Sha512)` takes the one you say, and `verify_pss(data, signature, hash)` is for RSA-PSS. ECDSA signatures are in DER, as everywhere in X.509; `x509.ecdsa_raw` and `x509.ecdsa_der` change them to and from the 64 bytes of JWT's ES256; for the 96 of ES384, `x509.ecdsa_raw_of(signature, 48)` and the same `ecdsa_der`. `x509.public_key(der)` and `x509.public_key_pem(text)` read a key alone (SPKI, and PKCS#1 in PEM).
 
 ## Making certificates
 
@@ -140,7 +140,7 @@ let answer = x509.issue(asked.server_template(90), asked.public_key, ca, ca_key)
 
 | Function | |
 |---|---|
-| `x509.generate_p256()`, `x509.generate_ed25519() -> PrivateKey!` | A new key |
+| `x509.generate_p256()`, `x509.generate_p384()`, `x509.generate_ed25519() -> PrivateKey!` | A new key |
 | `x509.private_key_pem(text)`, `x509.private_key(der) -> PrivateKey!` | PKCS#8, and in PEM also SEC1 (`EC PRIVATE KEY`) and PKCS#1 (`RSA PRIVATE KEY`). A test signature proves the parts belong together |
 | `x509.ed25519_key(seed) -> PrivateKey!` | From its 32 bytes |
 
@@ -154,7 +154,7 @@ For other formats built from the same parts: `x509.der(b)`, `der_at(b, at)`, `de
 
 ## Tested against
 
-- **[x509-limbo](https://github.com/C2SP/x509-limbo)**: 9,744 of its 9,810 cases get the wanted answer. The other 66 need what isn't here (revocation, SHA-384, ML-DSA) or are deliberate; the tests hold 316 of the cases, with every deliberate difference named. The main ones: missing key identifiers are accepted, as Go does; the common name is ignored, so it can't disagree; there's no list of public suffixes, so `*.co.uk` is an ordinary name.
+- **[x509-limbo](https://github.com/C2SP/x509-limbo)**: 9,752 of its 9,810 cases get the wanted answer, the chains of 14 well-known web sites among them. The other 58 need what isn't here (revocation, ML-DSA) or are deliberate; the tests hold 316 of the cases, with every deliberate difference named. The main ones: missing key identifiers are accepted, as Go does; the common name is ignored, so it can't disagree; there's no list of public suffixes, so `*.co.uk` is an ordinary name.
 - **[NIST PKITS](https://csrc.nist.gov/projects/pki-testing)**: 83 certificates from the parts on signatures, dates, names, basic constraints, key usage and name constraints all get the right answer. Left out: revocation, policies, DSA, and some cases with self-issued certificates, separate CRL keys and very long serial numbers.
 - **[Wycheproof](https://github.com/C2SP/wycheproof)**: its 953 signatures for ECDSA P-256, Ed25519 and RSA 2048 with SHA-256.
 - **OpenSSL**, both ways: its keys, certificates and requests are read here, and `tools/interop.sh` has it check ours (with `-x509_strict`).
@@ -167,18 +167,18 @@ The same work in BinX and with Go 1.25's `crypto/x509`: `binx bench` and `cd ben
 
 | Benchmark | BinX | BinX `--unchecked` | Go |
 |---|---|---|---|
-| read a certificate, 1000 times | 22 ms | 23 ms | 8 ms |
-| check a chain, RSA, 100 times | 10 ms | 10 ms | 5 ms |
-| check a chain, P-256, 100 times | 85 ms | 65 ms | 8 ms |
-| check a chain, Ed25519, 100 times | 13 ms | 13 ms | 6 ms |
-| make a P-256 certificate, 100 times | 78 ms | 54 ms | 15 ms |
+| read a certificate, 1000 times | 21 ms | 22 ms | 5 ms |
+| check a chain, RSA, 100 times | 10 ms | 10 ms | 4 ms |
+| check a chain, P-256, 100 times | 8 ms | 8 ms | 6 ms |
+| check a chain, Ed25519, 100 times | 13 ms | 13 ms | 5 ms |
+| make a P-256 certificate, 100 times | 36 ms | 37 ms | 10 ms |
 
-Go is faster everywhere. For P-256 nearly all the time is `std/crypto`'s arithmetic (0.6 ms a check), where Go has assembly.
+Go is faster at everything but P-256 chains, where they're close.
 
 ## Not here
 
 - **Revocation**: neither lists (CRLs) nor OCSP are checked; their addresses are given.
-- **SHA-384, SHA-512, RSA-PSS, P-384, P-521**: `std/crypto` doesn't have them, so signatures made with them can't be checked, and many public web sites' chains have one. `verify` then fails with `algorithm`. To connect to public sites use `std/tls`, which checks certificates itself.
+- **P-521, ML-DSA, SHA-1**, and RSA-PSS with other settings than TLS's (one hash, and a salt as long as it): `verify` fails with `algorithm`.
 - **Making RSA keys**: `std/crypto` can't. Existing RSA keys sign.
 - Encrypted private keys: decrypt them first (`openssl pkcs8`).
 - Certificate policies: read, not enforced; a chain that makes its policies critical constraints is refused.

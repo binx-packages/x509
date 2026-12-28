@@ -92,11 +92,11 @@ enum Reason {
   TooComplex = "too_complex"
 
   // Not a failure of this package.
-  OtherFailure = "other"
+  OtherReason = "other"
 }
 
 /*
-  Why a function of this package failed; OtherFailure for an error that isn't
+  Why a function of this package failed; OtherReason for an error that isn't
   its own.
 
     x509.verify(cert, check) catch e {
@@ -107,7 +107,7 @@ enum Reason {
     }
 */
 fn reason(e: Error) -> Reason {
-  Reason.from(e.fields["reason"] ?? "") catch OtherFailure
+  Reason.from(e.fields["reason"] ?? "") catch OtherReason
 }
 
 private fn bad(what: String) -> ! {

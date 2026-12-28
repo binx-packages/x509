@@ -582,7 +582,7 @@ fn test_reasons() {
   let other: Int! = NotFound("order 12", {"reason": "sold out"})
   match other {
     ok(_) -> assert(false, "found")
-    err(e) -> assert_eq(x509.reason(e), x509.OtherFailure)
+    err(e) -> assert_eq(x509.reason(e), x509.OtherReason)
   }
 }
 

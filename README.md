@@ -49,7 +49,7 @@ binx add github.com/binx-packages/x509
 | `min_rsa_bits` | `2048` | Shorter RSA keys are refused |
 | `max_signatures` | `100` | Signatures checked at most |
 
-A failure is `Unauthorized` (or `Invalid` for `Malformed`), and `x509.reason(e) -> Reason` says why, for a program (`OtherFailure` when the failure is another package's):
+A failure is `Unauthorized` (or `Invalid` for `Malformed`), and `x509.reason(e) -> Reason` says why, for a program (`OtherReason` when the failure is another package's):
 
 | Reason | Text | |
 |---|---|---|

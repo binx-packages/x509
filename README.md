@@ -43,34 +43,39 @@ binx add github.com/binx-packages/x509
 | `roots` | none | The authorities you trust. Without any, nothing is trusted |
 | `intermediates` | none | What the other side sent to link its certificate to a root: any order, never trusted by itself |
 | `name` | `""` | The host name or IP address it must be for. `""` checks no name: compare them yourself |
-| `usage` | `"server"` | `"server"`, `"client"`, `"code"`, `"email"`, `"time"`, `"ocsp"`, an object identifier, or `"any"` |
+| `usage` | `x509.Server` | `x509.Server`, `Client`, `CodeSigning`, `EmailProtection`, `TimeStamping`, `OcspSigning`, `OtherUsage("1.2.3")` for another object identifier, or `AnyUsage` to not check |
 | `at` | `0` | The moment to check at, in seconds since 1970; `0` is now |
 | `max_intermediates` | `8` | Authorities between the certificate and the root, at most |
 | `min_rsa_bits` | `2048` | Shorter RSA keys are refused |
 | `max_signatures` | `100` | Signatures checked at most |
 
-A failure is `Unauthorized` (or `Invalid` for `malformed`), and its field `"reason"` says why, for a program:
+A failure is `Unauthorized` (or `Invalid` for `Malformed`), and `x509.reason(e) -> Reason` says why, for a program (`OtherFailure` when the failure is another package's):
 
-| Reason | |
-|---|---|
-| `expired`, `not_yet_valid` | Its dates, or an authority's |
-| `name` | It isn't for `name` |
-| `usage` | It isn't for `usage`, or an authority isn't |
-| `untrusted` | No root signed it |
-| `signature`, `algorithm` | A signature that doesn't hold; an algorithm this package can't check |
-| `weak_key` | A short RSA key, DSA, an unusual curve |
-| `not_authority`, `path_length`, `name_constraint` | Signed by something that may not: no authority, too many under it, a name outside its limits |
-| `critical` | A critical extension this package doesn't know |
-| `too_complex` | More signatures or names than the limits |
-| `malformed` | Not a certificate |
+| Reason | Text | |
+|---|---|---|
+| `x509.Expired`, `NotYetValid` | `expired`, `not_yet_valid` | Its dates, or an authority's |
+| `WrongName` | `name` | It isn't for `name` |
+| `WrongUsage` | `usage` | It isn't for `usage`, or an authority isn't |
+| `Untrusted` | `untrusted` | No root signed it |
+| `BadSignature`, `UnusableAlgorithm` | `signature`, `algorithm` | A signature that doesn't hold; an algorithm or a kind of key this package can't use |
+| `WeakKey` | `weak_key` | A short RSA key, DSA, an unusual curve |
+| `NotAuthority`, `PathTooLong`, `NameNotAllowed` | `not_authority`, `path_length`, `name_constraint` | Signed by something that may not: no authority, too many under it, a name outside its limits |
+| `UnknownCritical` | `critical` | A critical extension this package doesn't know |
+| `TooComplex` | `too_complex` | More signatures or names than the limits |
+| `Malformed` | `malformed` | Not a certificate, a key or a request |
 
 ```binx
 x509.verify(server, x509.Check(roots: [ca], name: "bank.example")) catch e {
-  print("{e.fields["reason"] ?? ""}: {e.message}")
+  match x509.reason(e) {
+    Expired -> print("ask for a new one")
+    _ -> print("{x509.reason(e)}: {e.message}")
+  }
   // name: x509: the certificate isn't for "bank.example" but for shop.example, *.shop.example, 10.0.0.7
   return
 }
 ```
+
+The text is the failure's field `"reason"`, for logs.
 
 Names: `*.shop.example` is for `www.shop.example`, not for `shop.example` or `a.b.shop.example`, and a star is only ever the whole first label. IP addresses match only addresses in the certificate. The common name is never looked at. A name with letters outside ASCII is compared in its `xn--` form, which you give.
 
@@ -85,19 +90,19 @@ A certificate that is itself in `roots` is trusted, once its dates, name and use
 
 | `Certificate` | |
 |---|---|
-| `subject`, `issuer` | A `Name`: `.common_name()`, `.get("O")`, `.text()`, `.same(other)`, `.attributes` |
+| `subject`, `issuer` | A `Name`: `.common_name()`, `.get(x509.Organization)`, `.text()`, `.same(other)`, `.attributes` |
 | `dns_names`, `ips`, `emails`, `uris`, `directory_names`, `has_other_names`, `names()` | Who it's for; `names()` is the first four as text |
 | `not_before`, `not_after`, `is_valid_at(secs)` | Seconds since 1970 (`x509.time_text(secs)` writes one): `time.Time` stops in 2262, certificates in 9999 |
 | `version`, `serial`, `serial_text()`, `fingerprint()` | `fingerprint()` is the SHA-256 of the certificate, in hex |
 | `public_key`, `signature_algorithm`, `signature`, `signed`, `der`, `pem()` | |
 | `has_basic_constraints`, `ca`, `path_len` | Whether it's an authority; `path_len` is -1 without a limit |
-| `has_key_usage`, `key_usages()`, `usages`, `allows("server")` | `usages` are object identifiers |
+| `has_key_usage`, `key_usages()`, `usages`, `allows(x509.Server)` | What the key may do (`x509.DigitalSignature`, `KeyCertSign`...) and what the certificate is for (`x509.Server`...) |
 | `has_name_constraints`, `permitted`, `excluded` | An authority's limits |
 | `subject_key_id`, `authority_key_id`, `crl_urls`, `ocsp_urls`, `issuer_urls`, `policies` | |
 | `extensions`, `extension(oid)`, `unknown_critical` | Every extension, as its identifier and DER |
 | `is_for(name)`, `is_self_issued()`, `check_signed_by(issuer)`, `text()` | `check_signed_by` checks the signature only: use `verify` to trust |
 
-`PublicKey` has `kind` (`"rsa"`, `"p256"`, `"p384"`, `"p521"`, `"ed25519"`, or `""` for one this package can't use), `bits`, `key`, `der`, `pem()`, `same(other)`, `text()` and `verify(data, signature)`, which takes the kind's usual hash (SHA-384 for P-384, SHA-512 for P-521, else SHA-256); `verify_with(data, signature, crypto.Sha512)` takes the one you say, and `verify_pss(data, signature, hash)` is for RSA-PSS. ECDSA signatures are in DER, as everywhere in X.509; `x509.ecdsa_raw` and `x509.ecdsa_der` change them to and from the 64 bytes of JWT's ES256; for the 96 of ES384, `x509.ecdsa_raw_of(signature, 48)` and the same `ecdsa_der`. `x509.public_key(der)` and `x509.public_key_pem(text)` read a key alone (SPKI, and PKCS#1 in PEM).
+`PublicKey` has `kind` (`x509.Rsa`, `P256`, `P384`, `P521`, `Ed25519`, or `OtherKey` for one this package can't use), `bits`, `key`, `der`, `pem()`, `same(other)`, `text()` and `verify(data, signature)`, which takes the kind's usual hash (SHA-384 for P-384, SHA-512 for P-521, else SHA-256); `verify_with(data, signature, crypto.Sha512)` takes the one you say, and `verify_pss(data, signature, hash)` is for RSA-PSS. ECDSA signatures are in DER, as everywhere in X.509; `x509.ecdsa_raw` and `x509.ecdsa_der` change them to and from the 64 bytes of JWT's ES256; for the 96 of ES384, `x509.ecdsa_raw_of(signature, 48)` and the same `ecdsa_der`. `x509.public_key(der)` and `x509.public_key_pem(text)` read a key alone (SPKI, and PKCS#1 in PEM).
 
 ## Making certificates
 
@@ -108,7 +113,7 @@ Start from a template, change what you need, and sign it:
 | `x509.ca_template(common_name, days)`, `x509.server_template(names, days)`, `x509.client_template(common_name, days)` `-> Template!` | |
 | `x509.self_signed(template, key) -> Certificate!` | Signed by its own key: a root |
 | `x509.issue(template, public_key, ca, ca_key) -> Certificate!` | Signed by an authority. Refused when `ca` isn't one, `ca_key` isn't its key, or the certificate would outlive it |
-| `x509.name([["C", "CA"], ["O", "Shop"], ["CN", "Laval"]]) -> Name!` | A name; attributes by short name or identifier |
+| `x509.name([x509.Part(x509.Country, "CA"), x509.Part(x509.CommonName, "Laval")]) -> Name!` | A name, from its [parts](#names) in order |
 
 | `Template` setting | Default | Meaning |
 |---|---|---|
@@ -117,10 +122,42 @@ Start from a template, change what you need, and sign it:
 | `days`, `not_before`, `not_after` | 90, five minutes ago, `days` later | |
 | `ca`, `path_len` | `false`, `-1` | An authority; how many authorities may be under it |
 | `permitted`, `excluded` | none | An authority's limits: `"shop.example"`, `"10.0.0.0/8"`, `"help@shop.example"` |
-| `key_usages`, `usages` | none (the templates set them) | `"digitalSignature"`, `"keyCertSign"`...; `"server"`, `"client"`... or identifiers |
+| `key_usages`, `usages` | none (the templates set them) | Lists of [these](#what-a-certificate-is-for): `[x509.DigitalSignature]`, `[x509.Server, x509.Client]` |
 | `serial` | 16 random bytes | |
 | `crl_urls`, `ocsp_urls`, `issuer_urls` | none | |
 | `extensions` | none | Any other: `x509.Extension(oid, critical, value)`, the value made with `x509.write_der(tag, content)` |
+
+### What a certificate is for
+
+| `KeyUsage`: what its key may do | |
+|---|---|
+| `x509.DigitalSignature` | Sign: what TLS needs |
+| `KeyCertSign`, `CrlSign` | Sign certificates, and lists of revoked ones: an authority's |
+| `KeyEncipherment`, `DataEncipherment`, `KeyAgreement` | Encrypt keys or data, agree on a key |
+| `EncipherOnly`, `DecipherOnly` | With `KeyAgreement`, one direction only |
+| `ContentCommitment` | Sign what can't be denied later |
+
+| `Usage`: what the certificate is for | `text()` |
+|---|---|
+| `x509.Server`, `Client` | `server`, `client` |
+| `CodeSigning`, `EmailProtection`, `TimeStamping`, `OcspSigning` | `code`, `email`, `time`, `ocsp` |
+| `AnyUsage` | `any` |
+| `OtherUsage("1.3.6.1.4.1.311.10.3.4")` | The object identifier |
+
+`usage.oid()` is its object identifier, and `x509.Usage.from(text) -> Usage!` reads one that arrives as text, from either.
+
+### Names
+
+A `Part` is a field and its value. The fields: `x509.CommonName`, `Organization`, `OrganizationalUnit`, `Country` (two letters), `StateOrProvince`, `Locality`, `Street`, `PostalCode`, `SerialNumber`, `Title`, `GivenName`, `Surname`, `UserId`, `DomainComponent`, `EmailAddress`, and `OtherField("1.2.3.4")` for another object identifier.
+
+```binx
+var t = x509.ca_template("Montreal Test CA", 3650)
+t.subject = x509.name([x509.Part(x509.Country, "CA"), x509.Part(x509.StateOrProvince, "Quebec"), x509.Part(x509.CommonName, "Montreal Test CA")])
+print(t.subject.text())                               // C=CA, ST=Quebec, CN=Montreal Test CA
+print(t.subject.get(x509.StateOrProvince))            // Quebec
+```
+
+`x509.Field.from("ST")` reads one from its short name or its identifier.
 
 ### Signing requests
 
@@ -150,6 +187,10 @@ let answer = x509.issue(asked.server_template(90), asked.public_key, ca, ca_key)
 
 For other formats built from the same parts: `x509.der(b)`, `der_at(b, at)`, `der_items(content)`, `der_oid(d)`, `der_small_int(d, what)`, `write_der(tag, content)`, `write_oid(text)`, `pem_blocks(text)` and `pem(label, der)`.
 
+A PEM block's `label` is `x509.CertificateBlock`, `RequestBlock`, `PublicKeyBlock`, `PrivateKeyBlock`, `RsaPublicKeyBlock`, `RsaPrivateKeyBlock`, `EcPrivateKeyBlock`, `EncryptedKeyBlock`, or `OtherBlock("X509 CRL")` for any other words.
+
+A `GeneralName` (in `permitted` and `excluded`) has a `kind`: `x509.Dns`, `Ip`, `Email`, `Uri`, `Directory` or `OtherName`.
+
 `examples/montreal.bx` runs the examples above: `cd examples && binx run montreal.bx folder`.
 
 ## Tested against
@@ -178,7 +219,7 @@ Go is faster at everything but P-256 chains, where they're close.
 ## Not here
 
 - **Revocation**: neither lists (CRLs) nor OCSP are checked; their addresses are given.
-- **Ed448, ML-DSA, SHA-1**, and RSA-PSS with other settings than TLS's (one hash, and a salt as long as it): `verify` fails with `algorithm`.
+- **Ed448, ML-DSA, SHA-1**, and RSA-PSS with other settings than TLS's (one hash, and a salt as long as it): `verify` fails with `UnusableAlgorithm`.
 - Encrypted private keys: decrypt them first (`openssl pkcs8`).
 - Certificate policies: read, not enforced; a chain that makes its policies critical constraints is refused.
 - The computer's own list of authorities: give yours in `roots`.

@@ -8,7 +8,7 @@ import crypto
 import fs
 import x509
 
-let KINDS = ["rsa", "p256", "p384", "p521", "ed25519"]
+let KINDS = [x509.Rsa, x509.P256, x509.P384, x509.P521, x509.Ed25519]
 
 private fn file(name: String) -> String! {
   fs.read("tests/data/openssl/{name}.pem")
@@ -19,13 +19,13 @@ fn test_reads_certificates() -> ! {
   assert_eq(c.version, 3)
   assert_eq(c.subject.text(), "CN=shop.example")
   assert_eq(c.issuer.text(), "C=CA, O=Café Montréal, CN=Test CA rsa")
-  assert_eq(c.issuer.get("O"), "Café Montréal")
+  assert_eq(c.issuer.get(x509.Organization), "Café Montréal")
   assert_eq(c.names().join(" "), "shop.example *.shop.example 192.0.2.10 2001:db8::1 help@shop.example https://api.shop.example/v1")
   assert_eq(c.directory_names[0].text(), "L=Laval")
   assert(c.has_other_names, "other name")
   assert(c.has_basic_constraints and not c.ca, "not an authority")
-  assert_eq(c.key_usages().join(" "), "digitalSignature keyEncipherment")
-  assert(c.allows("server") and c.allows("client") and not c.allows("code"), "usages")
+  assert_eq(c.key_usages(), [x509.DigitalSignature, x509.KeyEncipherment])
+  assert(c.allows(x509.Server) and c.allows(x509.Client) and not c.allows(x509.CodeSigning), "usages")
   assert_eq(c.ocsp_urls.join(" "), "http://ocsp.shop.example")
   assert_eq(c.issuer_urls.join(" "), "http://ca.shop.example/ca.crt")
   assert_eq(c.crl_urls.join(" "), "http://ca.shop.example/ca.crl")
@@ -38,7 +38,7 @@ fn test_reads_certificates() -> ! {
   let ca = x509.parse_pem(file("ca_rsa")?)
   assert(ca.ca, "an authority")
   assert_eq(ca.path_len, 1)
-  assert_eq(ca.key_usages().join(" "), "keyCertSign cRLSign")
+  assert_eq(ca.key_usages(), [x509.KeyCertSign, x509.CrlSign])
   assert_eq(ca.public_key.text(), "RSA 2048")
   assert(ca.is_self_issued(), "self-signed")
   assert_eq(ca.subject_key_id.hex(), c.authority_key_id.hex())
@@ -72,7 +72,7 @@ fn test_checks_chains() -> ! {
 
 fn test_reads_keys() -> ! {
   for kind in KINDS {
-    let key = x509.private_key_pem(file(kind)?)
+    let key = x509.private_key_pem(file(kind.text())?)
     assert_eq(key.kind, kind)
     assert_eq(key.public_key().pem(), file("{kind}_public")?)
     let signature = key.sign("Laval".to_bytes())
@@ -109,7 +109,7 @@ fn test_refuses_other_keys() -> ! {
   }
 
   let public = x509.public_key_pem(file("k256_public")?)
-  assert_eq(public.kind, "")
+  assert_eq(public.kind, x509.OtherKey)
   assert_eq(public.text(), "ECDSA")
   assert(not public.verify("a".to_bytes(), "b".to_bytes()), "never")
 }
@@ -211,7 +211,7 @@ fn test_every_signature() {
 // Authorities with OpenSSL's keys, of every kind.
 fn test_issues_with_every_key() -> ! {
   for kind in KINDS {
-    let key = x509.private_key_pem(file(kind)?)
+    let key = x509.private_key_pem(file(kind.text())?)
     let ca = x509.self_signed(x509.ca_template("Laval Test CA", 90)?, key)
     let c = x509.issue(x509.server_template(["shop.example"], 9)?, key.public_key()?, ca, key)
     assert_eq(x509.verify(c, x509.Check(roots: [ca], name: "shop.example"))?.len(), 2)

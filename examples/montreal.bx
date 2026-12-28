@@ -17,6 +17,9 @@ fn main() -> ! {
   // An authority of your own.
   let ca_key = x509.generate_p256()
   var t = x509.ca_template("Montreal Test CA", 3650)
+  t.subject = x509.name([x509.Part(x509.Country, "CA"), x509.Part(x509.StateOrProvince, "Quebec"), x509.Part(x509.CommonName, "Montreal Test CA")])
+  print(t.subject.text())
+  print(t.subject.get(x509.StateOrProvince))
   t.permitted = ["shop.example", "10.0.0.0/8"]
   let ca = x509.self_signed(t, ca_key)
   fs.write("{folder}/ca.pem", ca.pem())
@@ -46,7 +49,10 @@ fn main() -> ! {
   let chain = x509.verify(server, x509.Check(roots: [ca], name: "www.shop.example"))
   print("{chain.len()} certificates, signed by {chain[1].subject.common_name()}")
   x509.verify(server, x509.Check(roots: [ca], name: "bank.example")) catch e {
-    print("{e.fields["reason"] ?? ""}: {e.message}")
+    match x509.reason(e) {
+      Expired -> print("ask for a new one")
+      _ -> print("{x509.reason(e)}: {e.message}")
+    }
     return
   }
 }

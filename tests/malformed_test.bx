@@ -189,7 +189,7 @@ fn test_every_cut_is_refused() -> ! {
 fn test_every_changed_byte_is_noticed() -> ! {
   let ca = sample("ca_p256")
   let der = sample("server_p256")?.der
-  let check = x509.Check(roots: [ca], usage: "any", at: ca.not_before + 86400)
+  let check = x509.Check(roots: [ca], usage: x509.AnyUsage, at: ca.not_before + 86400)
   var damaged = 0
   for i in 0..der.len() {
     for bit in [1, 0x20, 0x80] {
@@ -298,7 +298,7 @@ fn test_names_of_every_text_type() -> ! {
 
   refused(parsed(with_item(5, seq([x509.write_der(0x31, none_at_all())]))?), "empty part")
   refused(parsed(with_item(5, seq([x509.write_der(0x31, seq([cn]))]))?), "isn't a type and a value")
-  assert_eq(sample("ca_rsa")?.subject.get("L"), "")
+  assert_eq(sample("ca_rsa")?.subject.get(x509.Locality), "")
 }
 
 fn test_malformed_extensions() -> ! {
@@ -466,14 +466,14 @@ fn test_malformed_private_keys() -> ! {
     }
   }
   let bare = x509.write_der(4, crypto.sha256("Laval".to_bytes()))
-  match x509.private_key_pem(x509.pem("EC PRIVATE KEY", seq([one, bare]))) {
+  match x509.private_key_pem(x509.pem(x509.EcPrivateKeyBlock, seq([one, bare]))) {
     ok(_) -> assert(false, "read")
     err(e) -> refused(e.message, "doesn't say its curve")
   }
 }
 
 fn test_texts_without_what_was_asked() {
-  let key = x509.pem("SOMETHING", b([5, 0]))
+  let key = x509.pem(x509.OtherBlock("SOMETHING"), b([5, 0]))
   match x509.parse_pem(key) {
     ok(_) -> assert(false, "read")
     err(e) -> refused(e.message, "no certificate")
@@ -613,7 +613,7 @@ fn test_random_damage() -> ! {
       let c = x509.parse(data) catch _ {
         continue
       }
-      match x509.verify(c, x509.Check(roots: [ca], usage: "any", at: ca.not_before + 86400)) {
+      match x509.verify(c, x509.Check(roots: [ca], usage: x509.AnyUsage, at: ca.not_before + 86400)) {
         ok(_) -> assert(false, "a damaged certificate was accepted")
         err(_) -> {}
       }

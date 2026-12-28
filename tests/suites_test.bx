@@ -98,7 +98,7 @@ private fn check_case(all: List[String], p: List[String]) -> ! {
     roots: certs(all, p[7])?,
     intermediates: certs(all, p[8])?,
     name: p[3],
-    usage: p[2],
+    usage: x509.Usage.from(p[2])?,
     at: p[1].to_int() ?? 0,
     max_intermediates: if depth < 0 { 8 } else { depth }
   )
@@ -155,7 +155,7 @@ fn test_pkits() -> ! {
     }
 
     var why = ""
-    let check = x509.Check(roots: roots, intermediates: authorities, usage: "any", at: 1_600_000_000, max_signatures: 1000)
+    let check = x509.Check(roots: roots, intermediates: authorities, usage: x509.AnyUsage, at: 1_600_000_000, max_signatures: 1000)
     check_pkits(data, check) catch e {
       why = e.message
     }

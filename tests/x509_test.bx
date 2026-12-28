@@ -70,8 +70,8 @@ fn test_every_kind_of_key() -> ! {
   let key = x509.generate_ed25519()
   let cert = x509.issue(x509.client_template("payments", 30)?, key.public_key()?, root.cert, root.key)
   assert_eq(cert.public_key.text(), "Ed25519")
-  assert_eq(outcome(cert, x509.Check(roots: [root.cert], usage: "client")), "ok")
-  assert_eq(outcome(cert, x509.Check(roots: [root.cert], usage: "server")), "usage")
+  assert_eq(outcome(cert, x509.Check(roots: [root.cert], usage: x509.Client)), "ok")
+  assert_eq(outcome(cert, x509.Check(roots: [root.cert], usage: x509.Server)), "usage")
   match key.old_pem() {
     ok(_) -> assert(false, "Ed25519 has no older form")
     err(e) -> assert_eq(e.fields["reason"] ?? "", "algorithm")
@@ -84,15 +84,15 @@ fn test_everything_a_template_says() -> ! {
   let key = x509.generate_p256()
   let value = x509.write_der(0x0C, "caisse 4".to_bytes())
   let t = x509.Template(
-    subject: x509.name([["C", "CA"], ["ST", "Quebec"], ["DC", "example"], ["emailAddress", "ca@shop.example"], ["1.2.3.4", "x"], ["CN", "A, \"B\"\n"]])?,
+    subject: x509.name([x509.Part(x509.Country, "CA"), x509.Part(x509.StateOrProvince, "Quebec"), x509.Part(x509.DomainComponent, "example"), x509.Part(x509.EmailAddress, "ca@shop.example"), x509.Part(x509.OtherField("1.2.3.4"), "x"), x509.Part(x509.CommonName, "A, \"B\"\n")])?,
     not_before: 2_556_144_000,
     not_after: 253_402_300_799,
     ca: true,
     path_len: 0,
     permitted: ["shop.example", "10.0.0.0/8", "2001:db8::/33", ".mail.example", "help@shop.example"],
     excluded: ["old.shop.example"],
-    key_usages: ["digitalSignature", "keyCertSign", "decipherOnly"],
-    usages: ["server", "1.3.6.1.4.1.311.10.3.4"],
+    key_usages: [x509.DigitalSignature, x509.KeyCertSign, x509.DecipherOnly],
+    usages: [x509.Server, x509.OtherUsage("1.3.6.1.4.1.311.10.3.4")],
     serial: Bytes.from_list([0, 0, 200]) ?? value,
     crl_urls: ["http://ca.shop.example/a.crl"],
     ocsp_urls: ["http://ocsp.shop.example"],
@@ -105,8 +105,8 @@ fn test_everything_a_template_says() -> ! {
   assert_eq(x509.time_text(c.not_before), "2051-01-01 00:00:00 UTC")
   assert_eq(x509.time_text(c.not_after), "9999-12-31 23:59:59 UTC")
   assert_eq(c.path_len, 0)
-  assert_eq(c.key_usages().join(" "), "digitalSignature keyCertSign decipherOnly")
-  assert_eq(c.usages.join(" "), "1.3.6.1.5.5.7.3.1 1.3.6.1.4.1.311.10.3.4")
+  assert_eq(c.key_usages(), [x509.DigitalSignature, x509.KeyCertSign, x509.DecipherOnly])
+  assert_eq(c.usages, [x509.Server, x509.OtherUsage("1.3.6.1.4.1.311.10.3.4")])
   assert_eq(c.permitted.len(), 5)
   assert_eq(c.permitted[1].data.hex(), "0a000000ff000000")
   assert_eq(c.permitted[2].data.slice(16, 32).hex(), "ffffffff800000000000000000000000")
@@ -135,10 +135,7 @@ fn test_wrong_templates() -> ! {
   t.names = ["a@b@c"]
   cases["x509: \"a@b@c\" isn't an email address"] = t
   t = good
-  t.key_usages = ["sign"]
-  cases["x509: \"sign\" isn't a key usage"] = t
-  t = good
-  t.usages = ["web"]
+  t.usages = [x509.OtherUsage("web")]
   cases["x509: \"web\" isn't an object identifier"] = t
   t = good
   t.permitted = ["shop.example"]
@@ -197,7 +194,7 @@ fn test_wrong_templates() -> ! {
   let handmade = x509.issue(own, key.public_key()?, root.cert, root.key)
   assert_eq(outcome(handmade, x509.Check(roots: [root.cert], name: "shop.example")), "ok")
 
-  for bad in [["CN"], ["XX", "a"], ["C", "CAN"]] {
+  for bad in [x509.Part(x509.OtherField("XX"), "a"), x509.Part(x509.Country, "CAN")] {
     match x509.name([bad]) {
       ok(_) -> assert(false, "made")
       err(e) -> assert(e.message.starts_with("x509: "), e.message)
@@ -211,7 +208,9 @@ fn test_requests() -> ! {
   let r = x509.request(x509.server_template(["shop.example", "192.0.2.10"], 90)?, key)
   let read = x509.parse_request_pem(r.pem())
   assert_eq(read.names().join(" "), "shop.example 192.0.2.10")
-  assert_eq(read.extensions.len(), 2)
+  let asked = read.extensions
+  assert_eq([asked[0].oid, asked[1].oid, asked[2].oid], [x509.EXT_SUBJECT_ALT_NAME, x509.EXT_KEY_USAGE, x509.EXT_USAGES])
+  assert_eq(asked[2].value.hex(), "300a06082b06010505070301")
 
   let cert = x509.issue(read.server_template(90), read.public_key, root.cert, root.key)
   assert_eq(outcome(cert, x509.Check(roots: [root.cert], name: "192.0.2.10")), "ok")
@@ -288,7 +287,7 @@ fn test_authorities_only() -> ! {
 
   // Nor an authority whose key isn't for that.
   var t = x509.ca_template("No signing", 100)
-  t.key_usages = ["cRLSign"]
+  t.key_usages = [x509.CrlSign]
   let mute = below(t, root)
   var talking = mute.cert
   talking.has_key_usage = false
@@ -318,25 +317,25 @@ fn test_path_length() -> ! {
 fn test_usages() -> ! {
   let root = authority("Montreal Test CA")
   let c = server(["shop.example"], root)
-  for usage in ["client", "code", "email", "time", "ocsp", "1.2.3"] {
+  for usage in [x509.Client, x509.CodeSigning, x509.EmailProtection, x509.TimeStamping, x509.OcspSigning, x509.OtherUsage("1.2.3")] {
     assert_eq(outcome(c, x509.Check(roots: [root.cert], usage: usage)), "usage")
   }
-  assert_eq(outcome(c, x509.Check(roots: [root.cert], usage: "1.3.6.1.5.5.7.3.1")), "ok")
-  assert_eq(outcome(c, x509.Check(roots: [root.cert], usage: "any")), "ok")
+  assert_eq(outcome(c, x509.Check(roots: [root.cert], usage: x509.OtherUsage("1.3.6.1.5.5.7.3.1"))), "ok")
+  assert_eq(outcome(c, x509.Check(roots: [root.cert], usage: x509.AnyUsage)), "ok")
 
   // An authority for clients can't make servers.
   var t = x509.ca_template("Clients only", 100)
-  t.usages = ["client"]
+  t.usages = [x509.Client]
   let clients = below(t, root)
   let d = server(["shop.example"], clients)
   assert_eq(outcome(d, x509.Check(roots: [root.cert], intermediates: [clients.cert])), "usage")
 
   // A key that may only sign certificates can't serve.
   t = x509.server_template(["shop.example"], 9)
-  t.key_usages = ["cRLSign"]
+  t.key_usages = [x509.CrlSign]
   let e = x509.issue(t, x509.generate_p256()?.public_key()?, root.cert, root.key)
   assert_eq(outcome(e, x509.Check(roots: [root.cert])), "usage")
-  assert_eq(outcome(e, x509.Check(roots: [root.cert], usage: "any")), "ok")
+  assert_eq(outcome(e, x509.Check(roots: [root.cert], usage: x509.AnyUsage)), "ok")
 }
 
 fn test_critical_extensions() -> ! {
@@ -435,7 +434,7 @@ fn test_email_and_uri_constraints() -> ! {
     var c = root.cert
     if p[1].starts_with("urn:") {
       var u = x509.server_template([], 9)
-      u.subject = x509.name([["CN", "shop"]])
+      u.subject = x509.name([x509.Part(x509.CommonName, "shop")])
       u.extensions = [x509.Extension("2.5.29.17", false, x509.write_der(0x30, x509.write_der(0x86, p[1].to_bytes())))]
       c = x509.issue(u, x509.generate_p256()?.public_key()?, limited.cert, limited.key)
     } else {
@@ -458,7 +457,7 @@ fn test_email_in_the_subject() -> ! {
     let limited = below(t, root)
     for address in ["help@shop.example", "nobody"] {
       var s = x509.server_template(["shop.example"], 9)
-      s.subject = x509.name([["emailAddress", address]])
+      s.subject = x509.name([x509.Part(x509.EmailAddress, address)])
       let c = x509.issue(s, x509.generate_p256()?.public_key()?, limited.cert, limited.key)
       let good = mode == "permitted" and address != "nobody"
       assert_eq(outcome(c, x509.Check(roots: [root.cert], intermediates: [limited.cert])), if good { "ok" } else { "name_constraint" })
@@ -469,7 +468,7 @@ fn test_email_in_the_subject() -> ! {
 fn test_directory_constraints() -> ! {
   let root = authority("Montreal Test CA")
   var t = x509.ca_template("Limited", 100)
-  let shop = x509.name([["C", "CA"], ["O", "The  Shop"]])
+  let shop = x509.name([x509.Part(x509.Country, "CA"), x509.Part(x509.Organization, "The  Shop")])
   let list = x509.write_der(0xA0, x509.write_der(0x30, x509.write_der(0xA4, shop.raw)))
   t.extensions = [x509.Extension("2.5.29.30", true, x509.write_der(0x30, list))]
   let limited = below(t, root)
@@ -482,12 +481,12 @@ fn test_directory_constraints() -> ! {
   }
   for o in subjects.keys() {
     var s = x509.server_template(["shop.example"], 9)
-    s.subject = x509.name([["C", "CA"], ["O", o], ["CN", "shop"]])
+    s.subject = x509.name([x509.Part(x509.Country, "CA"), x509.Part(x509.Organization, o), x509.Part(x509.CommonName, "shop")])
     let c = x509.issue(s, x509.generate_p256()?.public_key()?, limited.cert, limited.key)
     assert_eq(outcome(c, check), subjects[o] ?? "")
   }
   var s = x509.server_template(["shop.example"], 9)
-  s.subject = x509.name([["C", "CA"]])
+  s.subject = x509.name([x509.Part(x509.Country, "CA")])
   let short = x509.issue(s, x509.generate_p256()?.public_key()?, limited.cert, limited.key)
   assert_eq(outcome(short, check), "name_constraint")
 }
@@ -508,6 +507,82 @@ fn test_too_many_names() -> ! {
   match x509.verify(c, x509.Check(roots: [root.cert], name: "bank.example")) {
     ok(_) -> assert(false, "ok")
     err(e) -> assert_eq(e.message, "x509: the certificate isn't for \"bank.example\" but for 600 other names")
+  }
+}
+
+// ================================================================ words that arrive as text
+
+// Each one goes to its text and its identifier, and comes back from both.
+fn test_usages_and_fields_from_text() -> ! {
+  for u in x509.USAGES {
+    assert_eq(x509.Usage.from(u.text()), u)
+    assert_eq(x509.Usage.from(u.oid()), u)
+  }
+  assert_eq(x509.Usage.from("code"), x509.CodeSigning)
+  assert_eq(x509.Usage.from("1.2.3"), x509.OtherUsage("1.2.3"))
+  assert_eq(x509.OtherUsage("1.2.3").text(), "1.2.3")
+
+  for f in x509.FIELDS {
+    assert_eq(x509.Field.from(f.text()), f)
+    assert_eq(x509.Field.from(f.oid()), f)
+  }
+  assert_eq(x509.Field.from("ST"), x509.StateOrProvince)
+  assert_eq(x509.Field.from("2.5.4.99"), x509.OtherField("2.5.4.99"))
+  assert_eq(x509.FIELDS.len(), x509.NAME_OIDS.len())
+
+  let usage = x509.Usage.from("web") catch Invalid {
+    x509.AnyUsage
+  }
+  assert_eq(usage, x509.AnyUsage)
+  let field = x509.Field.from("XX") catch Invalid {
+    x509.Title
+  }
+  assert_eq(field, x509.Title)
+
+  let n = x509.name([x509.Part(x509.Locality, "Laval"), x509.Part(x509.OtherField("1.2.3.4"), "x"), x509.Part(x509.Locality, "Lachine")])
+  assert_eq([n.get(x509.Locality), n.get(x509.OtherField("1.2.3.4")), n.get(x509.Title)], ["Laval", "x", ""])
+}
+
+// Reading takes larger numbers in an identifier than writing does.
+fn test_usage_with_a_huge_number() -> ! {
+  var t = x509.server_template(["shop.example"], 9)
+  t.usages = []
+  let oid = x509.write_der(0x06, Bytes.from_list([42, 0x84, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0]) ?? "".to_bytes())
+  t.extensions = [x509.Extension(x509.EXT_USAGES, false, x509.write_der(0x30, oid))]
+  let c = x509.self_signed(t, x509.generate_p256()?)
+  assert_eq(c.usages, [x509.OtherUsage("1.2.2251799813685248")])
+}
+
+fn test_pem_labels() -> ! {
+  for label in x509.LABELS {
+    let text = x509.pem(label, "a".to_bytes())
+    assert(text.starts_with("-----BEGIN {label.text()}-----\n"), text)
+    assert_eq(x509.pem_blocks(text)[0].label, label)
+  }
+  let list = x509.pem(x509.OtherBlock("X509 CRL"), "a".to_bytes())
+  assert_eq(x509.pem_blocks(list)[0].label, x509.OtherBlock("X509 CRL"))
+
+  // The name old programs give a request.
+  let r = x509.request(x509.server_template(["shop.example"], 9)?, x509.generate_p256()?)
+  let old = x509.pem(x509.OtherBlock("NEW CERTIFICATE REQUEST"), r.der)
+  assert_eq(x509.parse_request_pem(old).names(), ["shop.example"])
+}
+
+fn test_reasons() {
+  match x509.verify(x509.Certificate(not_after: 1), x509.Check()) {
+    ok(_) -> assert(false, "trusted")
+    err(e) -> assert_eq(x509.reason(e), x509.Expired)
+  }
+  match x509.parse("a".to_bytes()) {
+    ok(_) -> assert(false, "read")
+    err(e) -> assert_eq(x509.reason(e), x509.Malformed)
+  }
+
+  // Another package's failure says nothing here.
+  let other: Int! = NotFound("order 12", {"reason": "sold out"})
+  match other {
+    ok(_) -> assert(false, "found")
+    err(e) -> assert_eq(x509.reason(e), x509.OtherFailure)
   }
 }
 
@@ -551,7 +626,7 @@ fn test_hosts() {
 fn test_the_common_name_is_ignored() -> ! {
   let root = authority("Montreal Test CA")
   let c = x509.issue(x509.client_template("shop.example", 9)?, x509.generate_p256()?.public_key()?, root.cert, root.key)
-  match x509.verify(c, x509.Check(roots: [root.cert], usage: "client", name: "shop.example")) {
+  match x509.verify(c, x509.Check(roots: [root.cert], usage: x509.Client, name: "shop.example")) {
     ok(_) -> assert(false, "matched the common name")
     err(e) -> assert_eq(e.message, "x509: the certificate isn't for \"shop.example\" but for no name")
   }
@@ -603,9 +678,9 @@ fn test_times() {
 fn test_keys_stay_out_of_logs() -> ! {
   let key = x509.generate_p256()
   let b = x509.pem_blocks(key.pem())[0]
-  assert_eq(b.label, "PRIVATE KEY")
+  assert_eq(b.label, x509.PrivateKeyBlock)
   let same = x509.ed25519_key(crypto.random_bytes(32))
-  assert_eq(same.kind, "ed25519")
+  assert_eq(same.kind, x509.Ed25519)
   match x509.ed25519_key("short".to_bytes()) {
     ok(_) -> assert(false, "made")
     err(e) -> assert_eq(e.message, "x509: an Ed25519 seed is 32 bytes")

@@ -32,7 +32,7 @@ private fn zeros(n: Int) -> Bytes {
 }
 
 private fn sample(name: String) -> x509.Certificate! {
-  x509.parse_pem(fs.read("testdata/openssl/{name}.pem")?)
+  x509.parse_pem(fs.read("tests/data/openssl/{name}.pem")?)
 }
 
 private fn raws(content: Bytes) -> List[Bytes]! {
@@ -419,7 +419,7 @@ fn test_malformed_private_keys() -> ! {
   let ed = seq([x509.write_oid("1.3.101.112")?])
   let number = x509.write_der(4, crypto.sha256("Laval".to_bytes()))
   let point = x509.write_der(0xA1, x509.write_der(3, b([0]) + other.public_key()?.key))
-  let rsa = x509.private_key_pem(fs.read("testdata/openssl/rsa.pem")?)
+  let rsa = x509.private_key_pem(fs.read("tests/data/openssl/rsa.pem")?)
 
   let cases = {
     "isn't PKCS#8": seq([zero, ec]),
@@ -493,7 +493,7 @@ fn test_texts_without_what_was_asked() {
 fn test_signatures_can_not_be_changed() -> ! {
   let text = "Montreal".to_bytes()
   for name in ["rsa", "p256", "ed25519"] {
-    let key = x509.private_key_pem(fs.read("testdata/openssl/{name}.pem")?)
+    let key = x509.private_key_pem(fs.read("tests/data/openssl/{name}.pem")?)
     let public = key.public_key()
     let s = key.sign(text)
     assert(public.verify(text, s), "good")

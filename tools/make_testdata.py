@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes testdata/ from three public test suites, downloaded beforehand:
+"""Writes tests/data/ from three public test suites, downloaded beforehand:
 
   x509-limbo   https://github.com/C2SP/x509-limbo (limbo.json)
   Wycheproof   https://github.com/C2SP/wycheproof (testvectors_v1/*.json)
@@ -13,7 +13,7 @@ import json
 import os
 import sys
 
-OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "testdata")
+OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests/data")
 
 
 def der_of(pem):

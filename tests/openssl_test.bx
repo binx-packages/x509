@@ -11,7 +11,7 @@ import x509
 let KINDS = ["rsa", "p256", "p384", "p521", "ed25519"]
 
 private fn file(name: String) -> String! {
-  fs.read("testdata/openssl/{name}.pem")
+  fs.read("tests/data/openssl/{name}.pem")
 }
 
 fn test_reads_certificates() -> ! {
@@ -138,7 +138,7 @@ fn test_std_reads_them() -> ! {
 }
 
 private fn why_not(name: String) -> String {
-  let c = x509.parse_pem(fs.read("testdata/openssl/{name}.pem") catch "") catch e {
+  let c = x509.parse_pem(fs.read("tests/data/openssl/{name}.pem") catch "") catch e {
     return e.message
   }
   c.check_signed_by(c) catch e {

@@ -7,11 +7,11 @@ import fs
 import tls
 import x509
 
-let FOLDER = "testdata/made"
+let FOLDER = "tests/data/made"
 let PORT = 27941
 
 private fn make_files(kind: String) -> ! {
-  let ca_key = if kind == "p256" { x509.generate_p256()? } else { x509.private_key_pem(fs.read("testdata/openssl/{kind}.pem")?)? }
+  let ca_key = if kind == "p256" { x509.generate_p256()? } else { x509.private_key_pem(fs.read("tests/data/openssl/{kind}.pem")?)? }
   let ca = x509.self_signed(x509.ca_template("Montreal Test CA", 30)?, ca_key)
   fs.write("{FOLDER}/ca.pem", ca.pem())
 

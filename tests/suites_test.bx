@@ -108,7 +108,7 @@ private fn check_case(all: List[String], p: List[String]) -> ! {
 fn test_limbo() -> ! {
   var all: List[String] = []
   var count = 0
-  for line in fs.read("testdata/limbo.txt").trim().split("\n") {
+  for line in fs.read("tests/data/limbo.txt").trim().split("\n") {
     if line.starts_with("cert ") {
       all.push(line.slice(5, line.len()))
       continue
@@ -138,7 +138,7 @@ fn test_pkits() -> ! {
   var roots: List[x509.Certificate] = []
   var good = 0
   var refused = 0
-  for line in fs.read("testdata/pkits.txt").trim().split("\n") {
+  for line in fs.read("tests/data/pkits.txt").trim().split("\n") {
     let p = line.split(" ")
     let data = unbase64(p[1])
     if not p[0].ends_with("EE") {
@@ -182,7 +182,7 @@ private fn check_pkits(data: Bytes, check: x509.Check) -> ! {
 private fn wycheproof(name: String, wanted: Int) -> ! {
   var keys: List[x509.PublicKey] = []
   var count = 0
-  for line in fs.read("testdata/wycheproof_{name}.txt").trim().split("\n") {
+  for line in fs.read("tests/data/wycheproof_{name}.txt").trim().split("\n") {
     if line.starts_with("key ") {
       // Keys refused outright leave nothing to check with.
       let key = x509.public_key(hex(line.slice(4, line.len()))) catch e {

@@ -1,11 +1,11 @@
 #!/bin/sh
-# Writes testdata/openssl: keys, certificates and requests made by OpenSSL 3
-# or newer, for openssl_test.bx. Every key here is public: never use one.
+# Writes tests/data/openssl: keys, certificates and requests made by OpenSSL 3
+# or newer, for tests/openssl_test.bx. Every key here is public: never use one.
 set -eu
 cd "$(dirname "$0")/.."
-rm -rf testdata/openssl
-mkdir -p testdata/openssl
-cd testdata/openssl
+rm -rf tests/data/openssl
+mkdir -p tests/data/openssl
+cd tests/data/openssl
 
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa.pem
 openssl pkey -in rsa.pem -traditional -out rsa_old.pem

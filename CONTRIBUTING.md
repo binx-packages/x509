@@ -8,7 +8,7 @@ Questions and open-ended ideas go to the [discussions board](https://github.com/
 
 ## Pull requests
 
-Every change comes with a test, and `./test.sh` passes: it runs the tests, the public test suites among them, and requires every line of the package to run. A change that makes `verify` accept something it refused says which rule of RFC 5280 allows it; `suites_test.bx` lists every case where this package and x509-limbo disagree, and why. `./tools/interop.sh` checks what the package makes with OpenSSL. Format with `binx fmt`, and say what changed in the README. A change that touches speed comes with `binx bench` numbers before and after.
+Every change comes with a test, and `./test.sh` passes: it runs the tests, the public test suites among them, and requires every line of the package to run. A change that makes `verify` accept something it refused says which rule of RFC 5280 allows it; `tests/suites_test.bx` lists every case where this package and x509-limbo disagree, and why. `./tools/interop.sh` checks what the package makes with OpenSSL. Format with `binx fmt`, and say what changed in the README. A change that touches speed comes with `binx bench` numbers before and after.
 
 For anything bigger than a fix, open an issue first. One pull request per change.
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # OpenSSL reads and checks what this package makes: ./tools/interop.sh
-# (needs binx and OpenSSL 3 or newer). openssl_test.bx is the other way.
+# (needs binx and OpenSSL 3 or newer). tests/openssl_test.bx is the other way.
 set -eu
 cd "$(dirname "$0")/../examples"
 out=$(mktemp -d)

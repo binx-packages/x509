@@ -3,7 +3,7 @@ Copyright 2026 Israel Pereira and the BinX contributors
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-testdata/ holds test vectors of others, rewritten as one line each by
+tests/data/ holds test vectors of others, rewritten as one line each by
 tools/make_testdata.py:
 
   limbo.txt          a selection of x509-limbo
@@ -14,6 +14,6 @@ tools/make_testdata.py:
                      of NIST (https://csrc.nist.gov/projects/pki-testing), a
                      work of the United States government, in the public domain
 
-testdata/LICENSE-Apache-2.0 is the license of the first two. The keys and
-certificates in testdata/openssl were made with tools/make_openssl.sh; the
+tests/data/LICENSE-Apache-2.0 is the license of the first two. The keys and
+certificates in tests/data/openssl were made with tools/make_openssl.sh; the
 keys are public, so never use them.

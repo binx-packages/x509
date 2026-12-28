@@ -14,7 +14,7 @@ import (
 )
 
 func file(name string) []byte {
-	b, err := os.ReadFile("../../testdata/openssl/" + name + ".pem")
+	b, err := os.ReadFile("../../tests/data/openssl/" + name + ".pem")
 	if err != nil {
 		panic(err)
 	}

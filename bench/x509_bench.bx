@@ -1,6 +1,6 @@
 /*
   x509_bench.bx: benchmarks (binx bench). The same work as Go's
-  crypto/x509 in bench/go, on the same files (testdata/openssl). README.md
+  crypto/x509 in bench/go, on the same files (tests/data/openssl). README.md
   has the numbers.
 */
 
@@ -10,7 +10,7 @@ import x509
 let AT = 1800000000
 
 private fn file(name: String) -> x509.Certificate {
-  x509.parse_pem(fs.read("testdata/openssl/{name}.pem") catch "") catch x509.Certificate()
+  x509.parse_pem(fs.read("tests/data/openssl/{name}.pem") catch "") catch x509.Certificate()
 }
 
 // Reading a certificate, 1000 times.
@@ -48,7 +48,7 @@ fn bench_verify_ed25519_100() -> Int {
 
 // Making a server's certificate, 100 times.
 fn bench_issue_p256_100() -> Int {
-  let key = x509.private_key_pem(fs.read("testdata/openssl/p256.pem") catch "") catch x509.PrivateKey("", "".to_bytes())
+  let key = x509.private_key_pem(fs.read("tests/data/openssl/p256.pem") catch "") catch x509.PrivateKey("", "".to_bytes())
   let public = key.public_key() catch x509.PublicKey()
   let t = x509.server_template(["shop.example"], 9) catch x509.Template()
   let ca = x509.self_signed(x509.ca_template("Montreal Test CA", 90) catch t, key) catch x509.Certificate()

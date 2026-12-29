@@ -438,13 +438,14 @@ fn test_malformed_private_keys() -> ! {
 
   // An RSA key whose private exponent was damaged signs nothing usable.
   let d = rsa.der
-  let at = d.len() / 2
-  for place in [40, 330, at] {
+  var place = 40
+  while place < d.len() {
     let changed = d.slice(0, place) + b([d.byte(place) ^ 4]) + d.slice(place + 1, d.len())
     match x509.private_key(changed) {
       ok(k) -> assert(k.public_key()?.verify("a".to_bytes(), k.sign("a".to_bytes())?), "a key that doesn't work")
       err(_) -> {}
     }
+    place += 61
   }
 
   match x509.check_pair(key, other.public_key()?) {

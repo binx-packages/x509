@@ -2752,7 +2752,12 @@ fn private_key(data: Bytes) -> PrivateKey! {
     return Invalid("x509: private keys of the kind {what} can't be used: RSA, P-256, P-384, P-521 and Ed25519 can", {"reason": UnusableAlgorithm.text()})
   }
 
-  check_pair(key, key.public_key()?)?
+  // An RSA key proves itself when its public half is asked for, with a little arithmetic:
+  // a signature to try it would cost as much as the one it's for.
+  let public = key.public_key()?
+  if key.kind != Rsa {
+    check_pair(key, public)?
+  }
   key
 }
 

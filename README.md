@@ -21,9 +21,9 @@ fn main() -> ! {
 }
 ```
 
-- **Strict**: only DER in its one valid form. A length or number longer than it needs to be, data after the end, an extension written twice, or two signature algorithms that differ: refused.
+- **Strict**: only DER in its one valid form. A length or number longer than it needs to be, data after the end, an extension written twice, or two signature algorithms that differ: refused. Two harmless habits of real certificates are read: a `critical` that says false instead of nothing, and zeros at the end of a key usage.
 - **Refuses what it doesn't know**: a critical extension this package doesn't act on makes `verify` fail.
-- **Safe on hostile input**: at most 1 MB a certificate, and limits on signatures checked and names compared, so a chain made to be slow is refused.
+- **Safe on hostile input**: at most 1 MB a certificate, and limits on the signatures checked and on the names compared, their length included, so a chain made to be slow is refused.
 - **Keys**: RSA (2048 bits or more, with PKCS#1 v1.5 or PSS), ECDSA P-256, P-384 and P-521, each with SHA-256, SHA-384 or SHA-512, and Ed25519. No dependencies: the cryptography is `std/crypto`'s.
 
 Read [Not here](#not-here) before you use it for public web sites: revocation isn't checked.
@@ -100,7 +100,7 @@ A certificate that is itself in `roots` is trusted, once its dates, name and use
 | `has_name_constraints`, `permitted`, `excluded` | An authority's limits |
 | `subject_key_id`, `authority_key_id`, `crl_urls`, `ocsp_urls`, `issuer_urls`, `policies` | |
 | `extensions`, `extension(oid)`, `unknown_critical` | Every extension, as its identifier and DER |
-| `is_for(name)`, `is_self_issued()`, `check_signed_by(issuer)`, `text()` | `check_signed_by` checks the signature only: use `verify` to trust |
+| `is_for(name)`, `is_self_issued()`, `check_signed_by(issuer)`, `text()` | `check_signed_by` checks the signature only: use `verify` to trust. `text()` is for people: a line break or a comma inside a name is written with a `\` |
 
 `PublicKey` has `kind` (`x509.Rsa`, `P256`, `P384`, `P521`, `Ed25519`, or `OtherKey` for one this package can't use), `bits`, `key`, `der`, `pem()`, `same(other)`, `text()` and `verify(data, signature)`, which takes the kind's usual hash (SHA-384 for P-384, SHA-512 for P-521, else SHA-256); `verify_with(data, signature, crypto.Sha512)` takes the one you say, and `verify_pss(data, signature, hash)` is for RSA-PSS. ECDSA signatures are in DER, as everywhere in X.509; `x509.ecdsa_raw` and `x509.ecdsa_der` change them to and from the 64 bytes of JWT's ES256; for the 96 of ES384, `x509.ecdsa_raw_of(signature, 48)` and the same `ecdsa_der`. `x509.public_key(der)` and `x509.public_key_pem(text)` read a key alone (SPKI, and PKCS#1 in PEM).
 
@@ -119,6 +119,7 @@ Start from a template, change what you need, and sign it:
 |---|---|---|
 | `subject` | empty | |
 | `names` | none | Hosts, IP addresses, emails and URIs, told apart by how they're written |
+| `exact_names` | none | Names whose kind you say, for what `names` would take for another one: `[x509.GeneralName(x509.Uri, "urn:uuid:1")]` |
 | `days`, `not_before`, `not_after` | 90, five minutes ago, `days` later | |
 | `ca`, `path_len` | `false`, `-1` | An authority; how many authorities may be under it |
 | `permitted`, `excluded` | none | An authority's limits: `"shop.example"`, `"10.0.0.0/8"`, `"help@shop.example"` |
@@ -171,14 +172,14 @@ print(asked.names().join(" "))                        // api.shop.example
 let answer = x509.issue(asked.server_template(90), asked.public_key, ca, ca_key)
 ```
 
-`Request.server_template(days)` takes only the subject and the names from the request: decide yourself whether its owner may have them. Everything it asked for is in `extensions`.
+`Request.server_template(days)` takes only the subject and the names from the request: decide yourself whether its owner may have them. Everything it asked for is in `extensions`. Each name keeps the kind it was asked as (`asked.dns_names`, `ips`, `emails`, `uris`): a URI that only says `bank.example` stays a URI, in the template's `exact_names`, and never becomes a host name.
 
 ### Keys
 
 | Function | |
 |---|---|
 | `x509.generate_p256()`, `x509.generate_p384()`, `x509.generate_p521()`, `x509.generate_ed25519()`, `x509.generate_rsa(bits) -> PrivateKey!` | A new key |
-| `x509.private_key_pem(text)`, `x509.private_key(der) -> PrivateKey!` | PKCS#8, and in PEM also SEC1 (`EC PRIVATE KEY`) and PKCS#1 (`RSA PRIVATE KEY`). A test signature proves the parts belong together |
+| `x509.private_key_pem(text)`, `x509.private_key(der) -> PrivateKey!` | PKCS#8, and in PEM also SEC1 (`EC PRIVATE KEY`) and PKCS#1 (`RSA PRIVATE KEY`). The parts must belong together, a public key kept beside the private one included |
 | `x509.ed25519_key(seed) -> PrivateKey!` | From its 32 bytes |
 
 `PrivateKey` has `kind`, `der` (hidden in logs and JSON), `pem()` (PKCS#8), `old_pem()` (SEC1 or PKCS#1), `public_key()` and `sign(data)`.
@@ -189,7 +190,9 @@ For other formats built from the same parts: `x509.der(b)`, `der_at(b, at)`, `de
 
 A PEM block's `label` is `x509.CertificateBlock`, `RequestBlock`, `PublicKeyBlock`, `PrivateKeyBlock`, `RsaPublicKeyBlock`, `RsaPrivateKeyBlock`, `EcPrivateKeyBlock`, `EncryptedKeyBlock`, or `OtherBlock("X509 CRL")` for any other words.
 
-A `GeneralName` (in `permitted` and `excluded`) has a `kind`: `x509.Dns`, `Ip`, `Email`, `Uri`, `Directory` or `OtherName`.
+A `GeneralName` (in `permitted`, `excluded` and a template's `exact_names`) has a `kind`, `x509.Dns`, `Email`, `Uri`, `Ip`, `Directory` or `OtherName`, and its value: in `text` for the first three, `data` for `Ip` (its bytes) and `OtherName` (its DER), `name` for `Directory`.
+
+When it can't be told whether a name is inside an authority's limit (a URI without a host, an address that isn't one), the certificate is refused.
 
 `examples/montreal.bx` runs the examples above: `cd examples && binx run montreal.bx folder`.
 
@@ -201,6 +204,7 @@ A `GeneralName` (in `permitted` and `excluded`) has a `kind`: `x509.Dns`, `Ip`, 
 - **OpenSSL**, both ways: its keys, certificates and requests are read here, and `tools/interop.sh` has it check ours (with `-x509_strict`).
 - Real TLS connections with `std/tls`, certificates on both sides.
 - Every byte of a certificate cut or changed, and thousands damaged at random.
+- Certificates made to get past a limit, to put a false line in a log, or to keep `verify` busy (`tests/hostile_test.bx`).
 
 ## Speed
 

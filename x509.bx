@@ -380,9 +380,10 @@ private fn wide_text(b: Bytes, size: Int) -> String? {
       out.push(0xE0 | (c >> 12))
       out.push(0x80 | ((c >> 6) & 63))
       out.push(0x80 | (c & 63))
+    } else if c > 0x10FFFF {
+      return none
     } else {
-      // Past U+10FFFF this isn't UTF-8, and to_string gives none.
-      out.push(0xF0 | ((c >> 18) & 15))
+      out.push(0xF0 | (c >> 18))
       out.push(0x80 | ((c >> 12) & 63))
       out.push(0x80 | ((c >> 6) & 63))
       out.push(0x80 | (c & 63))
@@ -556,7 +557,7 @@ fn pem_blocks(text: String) -> List[Block]! {
     if line == "-----END {label}-----" {
       let der = base64.decode(body.join("")) ?? "".to_bytes()
       if der.len() == 0 {
-        bad("the PEM block \"{label}\" isn't base64")?
+        bad("the PEM block \"{escaped(label)}\" isn't base64")?
       }
       out.push(Block(Label.from(label), der))
       label = ""
@@ -564,15 +565,15 @@ fn pem_blocks(text: String) -> List[Block]! {
       continue
     }
     if line.contains(":") {
-      bad("the PEM block \"{label}\" has headers: encrypted keys aren't read, decrypt it first")?
+      bad("the PEM block \"{escaped(label)}\" has headers: encrypted keys aren't read, decrypt it first")?
     }
     if line.starts_with("-----") {
-      bad("the PEM block \"{label}\" isn't closed")?
+      bad("the PEM block \"{escaped(label)}\" isn't closed")?
     }
     body.push(line)
   }
   if label != "" {
-    bad("the PEM block \"{label}\" isn't closed")?
+    bad("the PEM block \"{escaped(label)}\" isn't closed")?
   }
   out
 }
@@ -722,37 +723,93 @@ type Name {
     if self.raw == other.raw {
       return true
     }
-    self.attributes.len() == other.attributes.len() and starts_name(other, self)
+    self.attributes.len() == other.attributes.len() and sets_of(self) == sets_of(other)
   }
 }
 
-// Whether `name` begins with every attribute of `prefix`.
-private fn starts_name(name: Name, prefix: Name) -> Bool {
-  let n = prefix.attributes.len()
-  if n > name.attributes.len() {
+/*
+  A name as it's compared: one text for each of its sets. The attributes of a
+  set have no order (DER sorts them by their bytes, which another string type
+  changes), so they're sorted here; the lengths keep two apart from one.
+*/
+private fn sets_of(name: Name) -> List[String] {
+  var out: List[String] = []
+  var set: List[String] = []
+  let all = name.attributes
+  for i in 0..all.len() {
+    set.push("{all[i].oid} {folded(all[i].value)}")
+    if i + 1 < all.len() and all[i + 1].set == all[i].set {
+      continue
+    }
+    set.sort()
+    var parts: List[String] = []
+    for a in set {
+      parts.push("{a.len()}:{a}")
+    }
+    out.push(parts.join(""))
+    set = []
+  }
+  out
+}
+
+// Whether a name begins with every set of `prefix`.
+private fn begins_with(sets: List[String], prefix: List[String]) -> Bool {
+  if prefix.len() > sets.len() {
     return false
   }
-  for i in 0..n {
-    let a = name.attributes[i]
-    let b = prefix.attributes[i]
-    if a.oid != b.oid or a.set != b.set or folded(a.value) != folded(b.value) {
+  for i in 0..prefix.len() {
+    if sets[i] != prefix[i] {
       return false
     }
   }
-
-  // Not in the middle of a set of attributes.
-  n == 0 or n == name.attributes.len() or name.attributes[n].set != prefix.attributes[n - 1].set
+  true
 }
 
 // Lowercase ASCII, without spaces at the ends or several in a row.
 private fn folded(s: String) -> String {
+  let low = s.lower()
+  if not low.starts_with(" ") and not low.ends_with(" ") and not low.contains("  ") {
+    return low
+  }
   var words: List[String] = []
-  for w in lower_ascii(s).split(" ") {
+  for w in low.split(" ") {
     if w != "" {
       words.push(w)
     }
   }
   words.join(" ")
+}
+
+// The most of a name, in bytes, that a message shows.
+let SHOWN = 200
+
+private fn cut(s: String) -> String {
+  if s.len() <= SHOWN {
+    return s
+  }
+
+  // Not in the middle of a letter.
+  var end = SHOWN
+  while s.byte(end) & 0xC0 == 0x80 {
+    end -= 1
+  }
+  "{s.slice(0, end)}..."
+}
+
+// A name in a message: `text()`, but not a megabyte of it.
+private fn shown(name: Name) -> String {
+  var parts: List[String] = []
+  var size = 0
+  for a in name.attributes {
+    if size > SHOWN {
+      parts.push("...")
+      break
+    }
+    let part = "{short_name(a.oid)}={escaped(cut(a.value))}"
+    parts.push(part)
+    size += part.len()
+  }
+  parts.join(", ")
 }
 
 // A value inside `text()`: what would be read as something else is escaped.
@@ -1168,7 +1225,7 @@ private fn rsa_bits(b: Bytes) -> Int! {
   if n.byte(0) >= 128 or n.byte(n.len() - 1) % 2 == 0 {
     bad("an RSA modulus is negative or even")?
   }
-  if e.byte(0) >= 128 or e.len() > 5 or bits_of(e) < 3 or e.byte(e.len() - 1) % 2 == 0 {
+  if e.byte(0) >= 128 or e.len() > 5 or bits_of(e) > 0xFFFFFFFF or bits_of(e) < 3 or e.byte(e.len() - 1) % 2 == 0 {
     bad("an RSA exponent isn't an odd number from 3 to 2^32")?
   }
 
@@ -1587,7 +1644,7 @@ type Certificate {
   // A few lines for people.
   fn text(self) -> String {
     let names = self.names()
-    let who = if names.len() > 0 { "\n  for: {names.join(", ")}" } else { "" }
+    let who = if names.len() > 0 { "\n  for: {escaped_list(names)}" } else { "" }
     let kind = if self.ca { " (authority)" } else { "" }
     "{self.subject.text()}{kind}{who}\n  issued by: {self.issuer.text()}\n  valid: {time_text(self.not_before)} to {time_text(self.not_after)}\n  key: {self.public_key.text()}, signed with {self.signature_algorithm.name()}\n  serial: {self.serial_text()}"
   }
@@ -1641,7 +1698,7 @@ fn parse(data: Bytes) -> Certificate! {
   if c.serial.byte(0) >= 128 {
     bad("the serial number is negative")?
   }
-  if c.serial.len() > 21 {
+  if without_zeros(c.serial).len() > 20 {
     bad("the serial number is longer than 20 bytes")?
   }
 
@@ -1692,7 +1749,12 @@ fn parse(data: Bytes) -> Certificate! {
 
 // The first certificate in PEM text.
 fn parse_pem(text: String) -> Certificate! {
-  parse_bundle(text)[0]
+  for b in pem_blocks(text) {
+    if b.label == CertificateBlock {
+      return parse(b.der)
+    }
+  }
+  Invalid("x509: there's no certificate in the text", {"reason": Malformed.text()})
 }
 
 // Every certificate in PEM text, in order (a chain, a file of roots); other
@@ -1955,7 +2017,9 @@ private fn read_general_name(d: Der, constraint: Bool) -> GeneralName! {
     }
     0xA4 -> GeneralName(kind: Directory, name: read_name(der(d.content)?)?)
     _ -> {
-      if d.tag & 0xC0 != 0x80 or d.number > 8 {
+      // otherName, x400Address, ediPartyName and registeredID. A kind above
+      // under a wrong tag would be set aside, and a limit with it.
+      if d.tag != 0xA0 and d.tag != 0xA3 and d.tag != 0xA5 and d.tag != 0x88 {
         bad("a name of an unknown kind")?
       }
       GeneralName(kind: OtherName, data: d.raw)
@@ -2016,8 +2080,8 @@ private fn is_host(s: String, star: Bool) -> Bool {
   covers nothing.
 */
 fn host_matches(pattern: String, host: String) -> Bool {
-  let h = lower_ascii(if host.ends_with(".") { host.slice(0, host.len() - 1) } else { host })
-  let p = lower_ascii(pattern)
+  let h = (if host.ends_with(".") { host.slice(0, host.len() - 1) } else { host }).lower()
+  let p = pattern.lower()
   if not is_host(h, false) or not is_host(p, true) {
     return false
   }
@@ -2231,24 +2295,33 @@ fn verify(cert: Certificate, check: Check) -> List[Certificate]! {
   }
 
   // Depth first: `open` holds the chains still to extend.
-  var open: List[List[Certificate]] = [[cert]]
+  var search = Search()
+  var open = [Path([cert], [0], [false])]
   var left = open.len()
   var signatures = 0
-  var comparisons = 0
   var why: List[Error] = []
   while left > 0 {
     left -= 1
-    let chain = open[left]
-    let child = chain[chain.len() - 1]
+    let path = open[left]
+    let last = path.chain.len() - 1
+    let child = path.chain[last]
 
     for k in 0..check.roots.len() + check.intermediates.len() {
       // Roots first: one of them ends the search at once.
       let is_root = k < check.roots.len()
       let issuer = if is_root { check.roots[k] } else { check.intermediates[k - check.roots.len()] }
-      if not issuer.subject.same(child.issuer) or in_chain(chain, issuer) {
+      let fits = search.same(2 * k + 2, issuer.subject, 2 * path.places[last] + 1, child.issuer)
+      if not fits {
         continue
       }
-      if not is_root and chain.len() > check.max_intermediates {
+      let again = search.in_path(path, k + 1, issuer)
+      if search.work > MAX_WORK {
+        refuse(TooComplex, "too many names to compare")?
+      }
+      if again {
+        continue
+      }
+      if not is_root and path.chain.len() > check.max_intermediates {
         refuse(PathTooLong, "more than {check.max_intermediates} authorities between the certificate and a root") catch e {
           why.push(e)
         }
@@ -2257,19 +2330,24 @@ fn verify(cert: Certificate, check: Check) -> List[Certificate]! {
       if signatures >= check.max_signatures {
         refuse(TooComplex, "no trusted chain found in {check.max_signatures} signatures")?
       }
-
       signatures += 1
-      comparisons += comparisons_of(chain, issuer)
-      if comparisons > MAX_COMPARISONS {
+
+      let below = search.below(path, issuer)
+      let limits = search.limits(k + 1, issuer)
+      search.work += work_of(below, limits) + child.signed.len() / 64 + issuer.usages.len()
+      if search.work > MAX_WORK {
         refuse(TooComplex, "too many names and name constraints to compare")?
       }
-      match check_link(chain, issuer, check, at) {
+      match check_link(path, issuer, check, at, below, limits) {
         ok -> {
-          var longer = chain
-          longer.push(issuer)
+          var longer = path
+          longer.chain.push(issuer)
           if is_root {
-            return longer
+            return longer.chain
           }
+          let own = search.same(2 * k + 2, issuer.subject, 2 * k + 3, issuer.issuer)
+          longer.places.push(k + 1)
+          longer.self_issued.push(own)
           if left < open.len() {
             open[left] = longer
           } else {
@@ -2292,51 +2370,144 @@ fn verify(cert: Certificate, check: Check) -> List[Certificate]! {
   if why.len() > 0 {
     return why[0]
   }
-  Unauthorized("x509: not signed by a trusted authority: the issuer is \"{cert.issuer.text()}\"", {"reason": Untrusted.text()})
+  Unauthorized("x509: not signed by a trusted authority: the issuer is \"{shown(cert.issuer)}\"", {"reason": Untrusted.text()})
 }
 
-// The same authority twice would make a loop: the same name and key.
-private fn in_chain(chain: List[Certificate], c: Certificate) -> Bool {
-  for x in chain {
-    if x.der == c.der or x.public_key.same(c.public_key) and x.subject.same(c.subject) and x.names().join("\n") == c.names().join("\n") {
-      return true
+// A chain being built: its certificates, which ones they are (0 for the first,
+// then the roots and the intermediates from 1), and whether each issued itself.
+private type Path {
+  chain: List[Certificate]
+  places: List[Int]
+  self_issued: List[Bool]
+}
+
+/*
+  What a `verify` has already worked out, so that a certificate met on many
+  paths is prepared once. `work` counts what was compared: hostile names can
+  be many, or long, or both.
+*/
+private type Search {
+  work: Int = 0
+
+  // Names as they're compared: 2 * place for a subject, + 1 for an issuer.
+  sets: Map[Int, List[String]] = {}
+  names: Map[Int, Compared] = {}
+  constraints: Map[Int, Compared] = {}
+
+  private var fn sets_at(self, at: Int, name: Name) -> List[String] {
+    match self.sets[at] {
+      some(sets) -> sets
+      none -> {
+        let sets = sets_of(name)
+        self.sets[at] = sets
+        sets
+      }
     }
   }
-  false
+
+  // `Name.same`, remembering what each name is compared as.
+  var fn same(self, at: Int, name: Name, other_at: Int, other: Name) -> Bool {
+    if name.raw == other.raw {
+      return true
+    }
+    if name.attributes.len() != other.attributes.len() {
+      return false
+    }
+    self.work += smaller(name.raw.len(), other.raw.len()) / 64
+    let a = self.sets_at(at, name)
+    let b = self.sets_at(other_at, other)
+    a == b
+  }
+
+  // The same authority twice would make a loop: the same names and key.
+  var fn in_path(self, path: Path, place: Int, c: Certificate) -> Bool {
+    for i in 0..path.chain.len() {
+      let x = path.chain[i]
+      if x.der == c.der {
+        return true
+      }
+      if not x.public_key.same(c.public_key) {
+        continue
+      }
+      let named = self.same(2 * path.places[i], x.subject, 2 * place, c.subject)
+      self.work += smaller(x.der.len(), c.der.len()) / 64
+      if named and x.dns_names == c.dns_names and x.ips == c.ips and x.emails == c.emails and x.uris == c.uris {
+        return true
+      }
+    }
+    false
+  }
+
+  // The names an issuer's limits hold for: everybody's below it but those
+  // that issued themselves a new certificate. Nothing when it has no limits.
+  var fn below(self, path: Path, issuer: Certificate) -> List[Compared] {
+    var out: List[Compared] = []
+    if not issuer.has_name_constraints {
+      return out
+    }
+    for i in 0..path.chain.len() {
+      if i > 0 and path.self_issued[i] {
+        continue
+      }
+      let place = path.places[i]
+      match self.names[place] {
+        some(names) -> out.push(names)
+        none -> {
+          let names = names_of(path.chain[i])
+          self.names[place] = names
+          out.push(names)
+        }
+      }
+    }
+    out
+  }
+
+  var fn limits(self, place: Int, issuer: Certificate) -> Compared {
+    match self.constraints[place] {
+      some(limits) -> limits
+      none -> {
+        let limits = Compared(permitted: prepared(issuer.permitted, true), excluded: prepared(issuer.excluded, true))
+        self.constraints[place] = limits
+        limits
+      }
+    }
+  }
+}
+
+private fn smaller(a: Int, b: Int) -> Int {
+  if a < b { a } else { b }
+}
+
+// Whom a message is about.
+private fn who(c: Certificate) -> String {
+  if c.subject.is_empty() { "the certificate" } else { "\"{shown(c.subject)}\"" }
 }
 
 // What every certificate of a chain must satisfy by itself.
 private fn check_common(c: Certificate, check: Check, at: Int) -> ! {
-  let who = if c.subject.is_empty() { "the certificate" } else { "\"{c.subject.text()}\"" }
   if c.unknown_critical.len() > 0 {
-    refuse(UnknownCritical, "{who} has a critical extension this program doesn't know ({c.unknown_critical.join(", ")})")?
+    refuse(UnknownCritical, "{who(c)} has a critical extension this program doesn't know ({cut(c.unknown_critical.join(", "))})")?
   }
   if at < c.not_before {
-    refuse(NotYetValid, "{who} is only valid from {time_text(c.not_before)}")?
+    refuse(NotYetValid, "{who(c)} is only valid from {time_text(c.not_before)}")?
   }
   if at > c.not_after {
-    refuse(Expired, "{who} expired on {time_text(c.not_after)}")?
+    refuse(Expired, "{who(c)} expired on {time_text(c.not_after)}")?
   }
   if c.public_key.kind == Rsa and c.public_key.bits < check.min_rsa_bits {
-    refuse(WeakKey, "{who} has an RSA key of {c.public_key.bits} bits, fewer than {check.min_rsa_bits}")?
+    refuse(WeakKey, "{who(c)} has an RSA key of {c.public_key.bits} bits, fewer than {check.min_rsa_bits}")?
   }
   if is_weak(c.public_key) {
-    refuse(WeakKey, "{who} has a key of a kind that isn't safe ({c.public_key.text()})")?
+    refuse(WeakKey, "{who(c)} has a key of a kind that isn't safe ({c.public_key.text()})")?
   }
   if not c.allows(check.usage) {
-    refuse(WrongUsage, "{who} isn't for the use \"{check.usage.text()}\"")?
+    refuse(WrongUsage, "{who(c)} isn't for the use \"{check.usage.text()}\"")?
   }
 }
 
-// DSA, and elliptic curves other than the usual three (P-521 is fine
-// for a certificate, though this package can't check what it signs).
+// DSA, and elliptic curves other than P-256, P-384 and P-521.
 private fn is_weak(key: PublicKey) -> Bool {
-  if key.kind != OtherKey {
-    return false
-  }
-  let curve = key.algorithm.params
-  let usual = curve == known_oid("1.3.132.0.35")
-  key.algorithm.oid == "1.2.840.10040.4.1" or key.algorithm.oid == OID_EC and not usual
+  key.kind == OtherKey and (key.algorithm.oid == "1.2.840.10040.4.1" or key.algorithm.oid == OID_EC)
 }
 
 // What only the first certificate must satisfy.
@@ -2360,57 +2531,128 @@ private fn check_leaf(c: Certificate, check: Check) -> ! {
 
 // Whether `issuer` may sign certificates at all.
 private fn check_may_sign(issuer: Certificate) -> ! {
-  let who = "\"{issuer.subject.text()}\""
   if issuer.version != 3 or not issuer.has_basic_constraints or not issuer.ca {
-    refuse(NotAuthority, "{who} isn't an authority: it can't sign certificates")?
+    refuse(NotAuthority, "{who(issuer)} isn't an authority: it can't sign certificates")?
   }
   if issuer.has_key_usage and issuer.key_usage & (1 << 5) == 0 {
-    refuse(NotAuthority, "{who} is an authority whose key may not sign certificates")?
+    refuse(NotAuthority, "{who(issuer)} is an authority whose key may not sign certificates")?
   }
 }
 
-// Whether `issuer` can come after `chain`.
-private fn check_link(chain: List[Certificate], issuer: Certificate, check: Check, at: Int) -> ! {
-  let child = chain[chain.len() - 1]
+// Whether `issuer` can come after `path`, whose names are `below`.
+private fn check_link(path: Path, issuer: Certificate, check: Check, at: Int, below: List[Compared], limits: Compared) -> ! {
+  let child = path.chain[path.chain.len() - 1]
   check_common(issuer, check, at)?
   check_may_sign(issuer)?
 
   // Authorities below this one that count: not those that issued
   // themselves a new certificate, nor the first certificate.
   if issuer.path_len >= 0 {
-    var below = 0
-    for i in 1..chain.len() {
-      if not chain[i].is_self_issued() {
-        below += 1
+    var count = 0
+    for i in 1..path.chain.len() {
+      if not path.self_issued[i] {
+        count += 1
       }
     }
-    if below > issuer.path_len {
-      refuse(PathTooLong, "\"{issuer.subject.text()}\" allows {issuer.path_len} authorities below it, and there are {below}")?
+    if count > issuer.path_len {
+      refuse(PathTooLong, "{who(issuer)} allows {issuer.path_len} authorities below it, and there are {count}")?
     }
   }
 
   check_signature(issuer.public_key, child.signature_algorithm, child.signed, child.signature)?
 
-  if issuer.has_name_constraints {
-    for i in 0..chain.len() {
-      if i == 0 or not chain[i].is_self_issued() {
-        check_names(chain[i], issuer)?
-      }
-    }
+  for names in below {
+    check_names(names, limits, issuer)?
   }
 }
 
 // ================================================================ name constraints
 
-// The most comparisons of a name with a constraint, for one `verify`.
-let MAX_COMPARISONS = 250000
+/*
+  The most work for one `verify`, in comparisons of a short name with a short
+  constraint; 64 bytes of a long one count as one more.
+*/
+let MAX_WORK = 250000
 
-private fn comparisons_of(chain: List[Certificate], issuer: Certificate) -> Int {
-  var names = 0
-  for c in chain {
-    names += c.dns_names.len() + c.ips.len() + c.emails.len() + c.uris.len() + c.directory_names.len() + c.subject.attributes.len()
+// A name or a constraint, ready to be compared.
+private type Side {
+  kind: NameKind
+  from: GeneralName
+
+  // The host, in lowercase: all of a Dns, the end of an Email, a Uri's own.
+  host: String = ""
+
+  // An email's part before the "@"; "" for a constraint on a whole host.
+  user: String = ""
+
+  // A directory name's sets.
+  sets: List[String] = []
+
+  // Whether it says what it should: a URI may have no host, a limit may be
+  // written wrongly.
+  clear: Bool = true
+}
+
+// A certificate's names, or an authority's limits, and their size in bytes.
+private type Compared {
+  names: List[Side] = []
+  permitted: List[Side] = []
+  excluded: List[Side] = []
+
+  fn size(self) -> Int {
+    var size = 0
+    for list in [self.names, self.permitted, self.excluded] {
+      for s in list {
+        size += s.from.text.len() + s.from.data.len() + s.from.name.raw.len()
+      }
+    }
+    size
   }
-  names * (issuer.permitted.len() + issuer.excluded.len())
+}
+
+private fn work_of(below: List[Compared], limits: Compared) -> Int {
+  let count = limits.permitted.len() + limits.excluded.len()
+  if count == 0 {
+    return 0
+  }
+  var names = 0
+  var size = 0
+  for b in below {
+    names += b.names.len()
+    size += b.size()
+  }
+
+  // Two texts are compared as far as the shorter one goes.
+  names * count + smaller(names * limits.size(), count * size) / 64
+}
+
+private fn prepared(names: List[GeneralName], limit: Bool) -> List[Side] {
+  var out: List[Side] = []
+  for n in names {
+    var s = Side(n.kind, n)
+    match n.kind {
+      Dns -> s.host = n.text.lower()
+      Email -> {
+        let at = n.text.find_last("@") ?? -1
+        s.host = n.text.slice(at + 1, n.text.len()).lower()
+        s.user = if at < 0 { "" } else { n.text.slice(0, at) }
+        s.clear = if limit and at < 0 { is_limit(s.host) } else { is_email(n.text) }
+      }
+      Uri -> {
+        s.host = (if limit { n.text } else { uri_host(n.text) }).lower()
+        s.clear = if limit { is_limit(s.host) } else { is_host(s.host, false) }
+      }
+      Directory -> s.sets = sets_of(n.name)
+      _ -> {}
+    }
+    out.push(s)
+  }
+  out
+}
+
+// A host, ".example.com" for those under one, or "" for all of them.
+private fn is_limit(host: String) -> Bool {
+  host == "" or is_host(if host.starts_with(".") { host.slice(1, host.len()) } else { host }, false)
 }
 
 private fn read_name_constraints(cert: Certificate, e: Extension) -> Certificate! {
@@ -2447,8 +2689,8 @@ private fn read_name_constraints(cert: Certificate, e: Extension) -> Certificate
   c
 }
 
-// Fails when a name of `c` is outside what the authority `issuer` may sign.
-private fn check_names(c: Certificate, issuer: Certificate) -> ! {
+// Every name of a certificate that a limit can hold for.
+private fn names_of(c: Certificate) -> Compared {
   var names: List[GeneralName] = []
   for d in c.dns_names {
     names.push(GeneralName(kind: Dns, text: d))
@@ -2477,27 +2719,39 @@ private fn check_names(c: Certificate, issuer: Certificate) -> ! {
       }
     }
   }
+  Compared(names: prepared(names, false))
+}
 
-  for n in names {
-    let shown = if n.kind == Ip { ip_text(n.data) } else if n.kind == Directory { n.name.text() } else { n.text }
-    for x in issuer.excluded {
+// Fails when one of these names is outside what the authority `issuer` may sign.
+private fn check_names(c: Compared, limits: Compared, issuer: Certificate) -> ! {
+  for n in c.names {
+    for x in limits.excluded {
       if x.kind == n.kind and in_subtree(n, x, true) {
-        refuse(NameNotAllowed, "\"{issuer.subject.text()}\" may not sign for \"{escaped(shown)}\"")?
+        refuse(NameNotAllowed, "{who(issuer)} may not sign for \"{one_name(n.from)}\"")?
       }
     }
 
     // With permitted names of its kind, a name must be in one of them.
     var limited = false
     var found = false
-    for x in issuer.permitted {
+    for x in limits.permitted {
       if x.kind == n.kind {
         limited = true
         found = found or in_subtree(n, x, false)
       }
     }
     if limited and not found {
-      refuse(NameNotAllowed, "\"{issuer.subject.text()}\" may only sign for other names than \"{escaped(shown)}\"")?
+      refuse(NameNotAllowed, "{who(issuer)} may only sign for other names than \"{one_name(n.from)}\"")?
     }
+  }
+}
+
+// A name in a message.
+private fn one_name(n: GeneralName) -> String {
+  match n.kind {
+    Ip -> ip_text(n.data)
+    Directory -> shown(n.name)
+    _ -> escaped(cut(n.text))
   }
 }
 
@@ -2506,29 +2760,16 @@ private fn check_names(c: Certificate, issuer: Certificate) -> ! {
   told (a kind of name this package doesn't compare, a URI without a host),
   the answer is the one that refuses the certificate: `excluded` itself.
 */
-private fn in_subtree(n: GeneralName, x: GeneralName, excluded: Bool) -> Bool {
+private fn in_subtree(n: Side, x: Side, excluded: Bool) -> Bool {
+  if not n.clear or not x.clear {
+    return excluded
+  }
   match n.kind {
-    Dns -> dns_within(lower_ascii(n.text), lower_ascii(x.text), excluded)
-    Ip -> ip_within(n.data, x.data)
-    Directory -> starts_name(n.name, x.name)
-    Email -> {
-      let parts = n.text.split("@")
-      if parts.len() != 2 {
-        return excluded
-      }
-      if x.text.contains("@") {
-        let wanted = x.text.split("@")
-        return wanted.len() == 2 and wanted[0] == parts[0] and lower_ascii(wanted[1]) == lower_ascii(parts[1])
-      }
-      host_within(parts[1], x.text)
-    }
-    Uri -> {
-      let host = uri_host(n.text)
-      if not is_host(host, false) {
-        return excluded
-      }
-      host_within(host, x.text)
-    }
+    Dns -> dns_within(n.host, x.host, excluded)
+    Ip -> ip_within(n.from.data, x.from.data)
+    Directory -> begins_with(n.sets, x.sets)
+    Email -> if x.user == "" { host_within(n.host, x.host) } else { n.user == x.user and n.host == x.host }
+    Uri -> host_within(n.host, x.host)
     OtherName -> excluded
   }
 }
@@ -2555,9 +2796,7 @@ private fn dns_within(name: String, constraint: String, excluded: Bool) -> Bool 
 // For emails and URIs "example.com" is that host only, ".example.com" the
 // ones under it.
 private fn host_within(host: String, constraint: String) -> Bool {
-  let h = lower_ascii(host)
-  let c = lower_ascii(constraint)
-  if c.starts_with(".") { h.ends_with(c) and h.len() > c.len() } else { c == "" or h == c }
+  if constraint.starts_with(".") { host.ends_with(constraint) and host.len() > constraint.len() } else { constraint == "" or host == constraint }
 }
 
 private fn ip_within(ip: Bytes, constraint: Bytes) -> Bool {
@@ -2574,7 +2813,8 @@ private fn ip_within(ip: Bytes, constraint: Bytes) -> Bool {
   true
 }
 
-// "shop.example" in "https://user@shop.example:8443/orders"; "" without one.
+// "shop.example" in "https://user@shop.example:8443/orders"; "" without one,
+// or with a "\\", after which browsers and other programs don't agree.
 private fn uri_host(uri: String) -> String {
   let start = uri.find("://") ?? -1
   if start < 0 {
@@ -2582,10 +2822,13 @@ private fn uri_host(uri: String) -> String {
   }
   var rest = uri.slice(start + 3, uri.len())
   for c in ["/", "?", "#"] {
-    rest = rest.split(c)[0]
+    rest = rest.slice(0, rest.find(c) ?? rest.len())
   }
-  let parts = rest.split("@")
-  parts[parts.len() - 1].split(":")[0]
+  if rest.contains("\\") {
+    return ""
+  }
+  rest = rest.slice((rest.find_last("@") ?? -1) + 1, rest.len())
+  rest.slice(0, rest.find(":") ?? rest.len())
 }
 
 // ================================================================ private keys
@@ -2742,7 +2985,7 @@ fn private_key(data: Bytes) -> PrivateKey! {
     // with the one the private key gives.
     key = PrivateKey(curve.kind, ec_pkcs8(curve.oid, sec1_number(items[2].content, curve.size)?))
     let point = sec1_point(items[2].content)
-    if point.len() > 0 and point != key.public_key().key {
+    if point.len() > 0 and whole_point(curve, point) != key.public_key()?.key {
       bad("the public key in a private key isn't its own")?
     }
   } else if algorithm.oid == OID_ED25519 {
@@ -2755,6 +2998,16 @@ fn private_key(data: Bytes) -> PrivateKey! {
   // An RSA key proves itself when its public half is asked for, with a little arithmetic:
   // a signature to try it would cost as much as the one it's for.
   let public = key.public_key()?
+  for i in 3..items.len() {
+    // PKCS#8's second version (RFC 5958) has the public key beside it.
+    if items[i].tag == 0x81 {
+      let given = whole_bits(Der(0x03, 3, items[i].content, items[i].raw), "the public key in a private key")
+      let whole = if curve.size > 0 { whole_point(curve, given) } else { given }
+      if whole != public.key {
+        bad("the public key in a private key isn't its own")?
+      }
+    }
+  }
   if key.kind != Rsa {
     check_pair(key, public)?
   }
@@ -2869,6 +3122,10 @@ type Template {
 
   // Any other extension, its value already in DER (write_der).
   extensions: List[Extension] = []
+
+  // Names whose kind you say, for what would be taken for another one: a URI
+  // like "urn:uuid:1" is GeneralName(x509.Uri, "urn:uuid:1").
+  exact_names: List[GeneralName] = []
 }
 
 // A certificate authority named `common_name`.
@@ -2925,7 +3182,7 @@ private fn make(t: Template, key: PublicKey, issuer: Name, issuer_id: Bytes, sig
   if to < from {
     bad("the certificate would end before it starts")?
   }
-  var named = t.names.len() > 0 or not t.subject.is_empty()
+  var named = t.names.len() + t.exact_names.len() > 0 or not t.subject.is_empty()
   for e in t.extensions {
     named = named or e.oid == EXT_SUBJECT_ALT_NAME
   }
@@ -2980,9 +3237,9 @@ private fn template_extensions(t: Template, key: PublicKey, issuer_id: Bytes) ->
   if t.usages.len() > 0 {
     out.push(write_extension(EXT_USAGES, false, write_usages(t.usages)?)?)
   }
-  if t.names.len() > 0 {
+  if t.names.len() + t.exact_names.len() > 0 {
     // RFC 5280: critical when there's no subject to look at instead.
-    out.push(write_extension(EXT_SUBJECT_ALT_NAME, t.subject.is_empty(), write_alt_names(t.names)?)?)
+    out.push(write_extension(EXT_SUBJECT_ALT_NAME, t.subject.is_empty(), write_alt_names(t)?)?)
   }
 
   out.push(write_extension(EXT_SUBJECT_KEY_ID, false, write_der(0x04, key_id(key)))?)
@@ -3048,12 +3305,31 @@ private fn write_usages(usages: List[Usage]) -> Bytes! {
   write_seq(oids)
 }
 
-private fn write_alt_names(names: List[String]) -> Bytes! {
+private fn write_alt_names(t: Template) -> Bytes! {
   var out: List[Bytes] = []
-  for n in names {
+  for n in t.names {
     out.push(write_general_name(n)?)
   }
+  for n in t.exact_names {
+    out.push(write_exact_name(n)?)
+  }
   write_seq(out)
+}
+
+// A name of the kind it says.
+private fn write_exact_name(n: GeneralName) -> Bytes! {
+  let out = match n.kind {
+    Dns -> write_der(0x82, n.text.to_bytes())
+    Email -> write_der(0x81, n.text.to_bytes())
+    Uri -> write_der(0x86, n.text.to_bytes())
+    Ip -> write_der(0x87, n.data)
+    Directory -> write_der(0xA4, n.name.raw)
+    OtherName -> n.data
+  }
+  if read_general_name(der(out)?, false)?.kind != n.kind {
+    bad("a name of the kind \"{n.kind}\" is of another one")?
+  }
+  out
 }
 
 // A name of the kind it looks like; `read_general_name` checks it.
@@ -3077,12 +3353,15 @@ private fn write_subtrees(tag: Int, names: List[String]) -> Bytes! {
   }
   var out: List[Bytes] = []
   for n in names {
+    if n.contains("@") and not is_email(n) {
+      bad("\"{escaped(n)}\" isn't an email address")?
+    }
     var item = write_der(if n.contains("@") { 0x81 } else { 0x82 }, n.to_bytes())
     if n.contains("/") {
       let parts = n.split("/")
       let ip = parse_ip(parts[0]) ?? "".to_bytes()
       let ones = parts[1].to_int() ?? -1
-      if ip.len() == 0 or ones < 0 or ones > ip.len() * 8 {
+      if parts.len() != 2 or ip.len() == 0 or ones < 0 or ones > ip.len() * 8 or "{ones}" != parts[1] {
         bad("\"{n}\" isn't a range of addresses, like 10.0.0.0/8")?
       }
       var mask: List[Int] = []
@@ -3130,9 +3409,27 @@ type Request {
     A template for a server's certificate with the subject and names asked
     for. Check them first: whoever holds the key can ask for any name.
     Nothing else that was asked (to be an authority, say) is taken over.
+    Every name keeps its kind: a URI that is written like a host name goes
+    to `exact_names`, or it would become a host name.
   */
   fn server_template(self, days: Int) -> Template {
-    Template(subject: self.subject, names: self.names(), days: days, key_usages: [DigitalSignature], usages: [Server])
+    var t = Template(subject: self.subject, days: days, key_usages: [DigitalSignature], usages: [Server])
+    t.names = Certificate(dns_names: self.dns_names, ips: self.ips).names()
+    for e in self.emails {
+      if e.contains("://") {
+        t.exact_names.push(GeneralName(Email, e))
+      } else {
+        t.names.push(e)
+      }
+    }
+    for u in self.uris {
+      if u.contains("://") {
+        t.names.push(u)
+      } else {
+        t.exact_names.push(GeneralName(Uri, u))
+      }
+    }
+    t
   }
 }
 
@@ -3140,8 +3437,8 @@ type Request {
 // usages and uses.
 fn request(t: Template, key: PrivateKey) -> Request! {
   var extensions: List[Bytes] = []
-  if t.names.len() > 0 {
-    extensions.push(write_extension(EXT_SUBJECT_ALT_NAME, false, write_alt_names(t.names)?)?)
+  if t.names.len() + t.exact_names.len() > 0 {
+    extensions.push(write_extension(EXT_SUBJECT_ALT_NAME, false, write_alt_names(t)?)?)
   }
   if t.key_usages.len() > 0 {
     extensions.push(write_extension(EXT_KEY_USAGE, true, write_key_usage(t.key_usages))?)
@@ -3219,7 +3516,7 @@ fn parse_request_pem(text: String) -> Request! {
 
 // ================================================================ small helpers
 
-// A date and time in UTC, any year from 1 to 9999: time.Time ends in 2262,
+// A date and time in UTC, any year from 0 to 9999: time.Time ends in 2262,
 // and certificates can say 9999.
 type Civil {
   year: Int
@@ -3236,7 +3533,7 @@ private fn civil(secs: Int) -> Civil {
 
   // Days to a date (Howard Hinnant's civil_from_days), from March of year 0.
   let z = days + 719468
-  let era = z / 146097
+  let era = (if z >= 0 { z } else { z - 146096 }) / 146097
   let doe = z - era * 146097
   let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
@@ -3327,16 +3624,4 @@ private fn key_of(names: Map[String, String], value: String) -> String? {
     }
   }
   none
-}
-
-// Host names compare without case, in ASCII only: `lower()` also changes
-// letters like the Kelvin sign, which would make two names equal.
-private fn lower_ascii(s: String) -> String {
-  let b = s.to_bytes()
-  var out: List[Int] = []
-  for i in 0..b.len() {
-    let c = b.byte(i)
-    out.push(if c >= 65 and c <= 90 { c + 32 } else { c })
-  }
-  byte_list(out).to_string() ?? s
 }

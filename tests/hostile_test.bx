@@ -384,7 +384,8 @@ fn test_long_names_on_many_paths() -> ! {
   let key = x509.generate_p256()
   var middle: List[x509.Certificate] = [heavy.cert]
   for i in 0..49 {
-    var m = x509.ca_template("Middle", 100)
+    // Fewer days than its authority: a second may pass between the two.
+    var m = x509.ca_template("Middle", 90)
     m.names = ["m{i}.example"]
     middle.push(x509.issue(m, key.public_key()?, heavy.cert, heavy.key)?)
   }

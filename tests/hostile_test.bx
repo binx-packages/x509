@@ -64,7 +64,7 @@ private fn reason(r: x509.Certificate!) -> String {
 
 // A URI whose host can't be told isn't let past an excluded one.
 fn test_excluded_uris() -> ! {
-  let root = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let root = authority(x509.ca_template("Montreal Test CA", 200)?)
   var t = x509.ca_template("Limited", 100)
   t.extensions = [limits(0xA1, [x509.write_der(0x86, "bank.example".to_bytes())])]
   let limited = below(t, root)
@@ -92,7 +92,7 @@ fn test_excluded_uris() -> ! {
 
 // A limit that names no host at all can't be told either.
 fn test_limits_without_a_host() -> ! {
-  let root = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let root = authority(x509.ca_template("Montreal Test CA", 200)?)
   let cases = {
     "uri|https://bank.example|https://shop.example/": "name_constraint",
     "email|@bank.example|boss@bank.example": "name_constraint",
@@ -116,7 +116,7 @@ fn test_limits_without_a_host() -> ! {
 
 // A dot or a space at the end of the subject's address doesn't get past.
 fn test_odd_emails_in_the_subject() -> ! {
-  let root = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let root = authority(x509.ca_template("Montreal Test CA", 200)?)
   let cases = {
     "bank.example|boss@bank.example": "name_constraint",
     "bank.example|boss@bank.example.": "name_constraint",
@@ -150,7 +150,7 @@ fn test_sets_have_no_order() -> ! {
   let together = x509.write_der(0x30, x509.write_der(0x31, o + ou))
   let apart = x509.write_der(0x30, x509.write_der(0x31, o) + x509.write_der(0x31, ou))
 
-  let root = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let root = authority(x509.ca_template("Montreal Test CA", 200)?)
   var t = x509.ca_template("Limited", 100)
   t.extensions = [limits(0xA1, [x509.write_der(0xA4, together)])]
   let limited = below(t, root)
@@ -220,7 +220,7 @@ private fn asking(names: Bytes) -> x509.Request! {
 }
 
 fn test_a_requests_names_keep_their_kind() -> ! {
-  let ca = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let ca = authority(x509.ca_template("Montreal Test CA", 200)?)
   for uri in ["bank.example", "10.0.0.7", "urn:uuid:1", "x@shop.example", "https://shop.example/"] {
     let asked = asking(x509.write_der(0x86, uri.to_bytes()))
     let c = x509.issue(asked.server_template(9), asked.public_key, ca.cert, ca.key)
@@ -242,7 +242,7 @@ fn test_a_requests_names_keep_their_kind() -> ! {
 
 // Every kind, given by itself, in certificates and in requests.
 fn test_names_of_a_kind_that_is_said() -> ! {
-  let ca = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let ca = authority(x509.ca_template("Montreal Test CA", 200)?)
   var t = x509.client_template("payments", 9)
   t.names = ["shop.example"]
   t.exact_names = [
@@ -272,7 +272,7 @@ fn test_names_of_a_kind_that_is_said() -> ! {
 // ================================================================ false lines
 
 fn test_text_cannot_be_faked() -> ! {
-  let ca = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let ca = authority(x509.ca_template("Montreal Test CA", 200)?)
   var t = x509.client_template("laval", 9)
   let evil = "x:1\n  issued by: CN=Bank Root"
   t.extensions = [alt_names(x509.write_der(0x86, evil.to_bytes()) + x509.write_der(0x86, "https://shop.example/?a=1".to_bytes()))]
@@ -292,7 +292,7 @@ fn test_text_cannot_be_faked() -> ! {
 
 // A directory name in a message is escaped once, and cut when it's long.
 fn test_names_in_messages() -> ! {
-  let root = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let root = authority(x509.ca_template("Montreal Test CA", 200)?)
   let bank = x509.name([x509.Part(x509.Organization, "Bank, Inc")])
   var t = x509.ca_template("Limited", 100)
   t.extensions = [limits(0xA1, [x509.write_der(0xA4, bank.raw)])]
@@ -322,7 +322,7 @@ fn test_names_in_messages() -> ! {
   }
   var u = x509.client_template("x", 9)
   u.subject = x509.name(parts)
-  let far = below(x509.ca_template("Elsewhere", 100)?, authority(x509.ca_template("Elsewhere", 100)?)?)
+  let far = below(x509.ca_template("Elsewhere", 100)?, authority(x509.ca_template("Elsewhere", 200)?)?)
   match x509.verify(below(u, far)?.cert, x509.Check(roots: [root.cert], usage: x509.Server, at: 1)) {
     ok(_) -> assert(false, "trusted")
     err(e) -> assert(e.message.len() < 400 and e.message.contains("OU=Team 1, ") and e.message.contains(", ...\""), e.message)
@@ -353,7 +353,7 @@ fn test_long_uris_against_many_limits() -> ! {
   var u = x509.client_template("payments", 9)
   u.names = ["https://a/{"/".repeat(60_000)}"]
   let c = below(u, evil)
-  let root = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let root = authority(x509.ca_template("Montreal Test CA", 200)?)
   let ms = timed(c.cert, x509.Check(roots: [root.cert], intermediates: [evil.cert], usage: x509.Client), ["untrusted", "too_complex"])
   assert(ms < SLOW, "{ms} ms")
 }
@@ -362,7 +362,7 @@ fn test_a_long_issuer_and_many_authorities() -> ! {
   let far = authority(x509.ca_template("y".repeat(500_000), 100)?)
   let c = below(x509.client_template("payments", 9)?, far)
   let small = authority(x509.ca_template("s", 100)?)
-  let root = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let root = authority(x509.ca_template("Montreal Test CA", 200)?)
   let check = x509.Check(roots: [root.cert], intermediates: List.filled(4_000, small.cert), usage: x509.Client)
   let ms = timed(c.cert, check, ["untrusted"])
   assert(ms < SLOW, "{ms} ms")
@@ -396,7 +396,7 @@ fn test_long_names_on_many_paths() -> ! {
   }
   u.extensions = [alt_names(all.to_bytes())]
   let c = x509.issue(u, x509.generate_p256()?.public_key()?, middle[1], key)
-  let root = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let root = authority(x509.ca_template("Montreal Test CA", 200)?)
   let ms = timed(c, x509.Check(roots: [root.cert], intermediates: middle, usage: x509.Client), ["untrusted", "too_complex"])
   assert(ms < SLOW, "{ms} ms")
 }
@@ -415,7 +415,7 @@ fn test_the_same_authority_many_times() -> ! {
     many.push(x509.self_signed(t, key)?)
   }
   let c = x509.issue(x509.client_template("payments", 9)?, x509.generate_p256()?.public_key()?, many[0], key)
-  let root = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let root = authority(x509.ca_template("Montreal Test CA", 200)?)
   let ms = timed(c, x509.Check(roots: [root.cert], intermediates: many, usage: x509.Client), ["too_complex"])
   assert(ms < SLOW, "{ms} ms")
 }
@@ -428,7 +428,7 @@ fn test_long_certificates_signed_wrongly() -> ! {
   for _ in 0..20 {
     others.push(authority(t)?.cert)
   }
-  let root = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let root = authority(x509.ca_template("Montreal Test CA", 200)?)
   let ms = timed(c.cert, x509.Check(roots: [root.cert], intermediates: others, usage: x509.Client), ["signature", "too_complex"])
   assert(ms < SLOW, "{ms} ms")
 }
@@ -537,7 +537,7 @@ fn test_rsa_exponents() -> ! {
 
 // Text of four bytes a letter stops where Unicode does.
 fn test_letters_past_the_end() -> ! {
-  let ca = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let ca = authority(x509.ca_template("Montreal Test CA", 200)?)
   let cases = [[0, 1, 0, 65], [0, 0x10, 255, 255], [0, 0x11, 0, 0], [0, 0x41, 0, 65], [255, 255, 255, 255]]
   for i in 0..cases.len() {
     let raw = x509.write_der(0x30, x509.write_der(0x31, attribute("2.5.4.10", 0x1C, bytes(cases[i]))?))
@@ -549,7 +549,7 @@ fn test_letters_past_the_end() -> ! {
 }
 
 fn test_the_first_certificate_of_a_text() -> ! {
-  let good = authority(x509.ca_template("Montreal Test CA", 100)?)
+  let good = authority(x509.ca_template("Montreal Test CA", 200)?)
   let bad = "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n"
   assert_eq(x509.parse_pem(good.key.pem() + good.cert.pem() + bad)?.subject.text(), "CN=Montreal Test CA")
   assert(reason(x509.parse_pem(bad + good.cert.pem())) != "read", "the second one is read")

@@ -66,7 +66,7 @@ fn test_makes_a_chain() -> ! {
 
 fn test_every_kind_of_key() -> ! {
   let ed = x509.generate_ed25519()
-  let root = Authority(x509.self_signed(x509.ca_template("Montreal Test CA", 100)?, ed)?, ed)
+  let root = Authority(x509.self_signed(x509.ca_template("Montreal Test CA", 200)?, ed)?, ed)
   let key = x509.generate_ed25519()
   let cert = x509.issue(x509.client_template("payments", 30)?, key.public_key()?, root.cert, root.key)
   assert_eq(cert.public_key.text(), "Ed25519")
